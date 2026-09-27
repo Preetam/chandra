@@ -25,32 +25,35 @@ func envDataRoot() string {
 }
 
 // DataLayout holds resolved paths under the data root.
+// Older ALWAYS.md and memories/ files may still be on disk; the process leaves them alone.
 type DataLayout struct {
-	Root           string
-	State          string
-	AlwaysMD       string
-	MemoriesRoot   string
-	MemoriesDaily  string
-	MemoriesWeekly string
+	Root  string
+	State string
+	Inbox string
 }
 
 func DefaultDataLayout() DataLayout {
 	root := envDataRoot()
 	return DataLayout{
-		Root:           root,
-		State:          filepath.Join(root, "state.json"),
-		AlwaysMD:       filepath.Join(root, "ALWAYS.md"),
-		MemoriesRoot:   filepath.Join(root, "memories"),
-		MemoriesDaily:  filepath.Join(root, "memories", "daily"),
-		MemoriesWeekly: filepath.Join(root, "memories", "weekly"),
+		Root:  root,
+		State: filepath.Join(root, "state.json"),
+		Inbox: filepath.Join(root, "inbox"),
 	}
 }
 
 func (d DataLayout) EnsureDirs() error {
-	for _, dir := range []string{d.Root, d.MemoriesRoot, d.MemoriesDaily, d.MemoriesWeekly} {
+	for _, dir := range []string{d.Root, d.Inbox} {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

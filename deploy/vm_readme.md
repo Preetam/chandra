@@ -68,7 +68,7 @@ www.isomerous.com
 | Binary | `/usr/local/bin/chandra` |
 | systemd unit | `/etc/systemd/system/chandra.service` |
 | Secrets | `/etc/chandra.env` (mode `600`, root-owned; systemd reads it, process does not need to read the file) |
-| Data root (default) | `/var/lib/chandra` — `state.json`, `ALWAYS.md`, `REMINDERS.md`, `memories/` |
+| Data root (default) | `/var/lib/chandra` — `state.json`, `inbox/`. Older `ALWAYS.md` and `memories/` are left in place. |
 | Service user | `chandra` — **not** root; data dir must be `chown chandra:chandra` |
 
 Optional: keep bot data on the volume (same backup story as www/mysql):
@@ -85,7 +85,7 @@ sudo systemctl restart chandra
 
 **Deploy / upgrade:** merging to `main` in `Preetam/chandra` installs the binary. The server-side receiver is `/usr/local/sbin/chandra-deploy` (see `deploy/chandra-deploy.sh`). From a checkout, `./deploy/deploy-chandra.sh` does the same install over your own SSH key.
 
-Secrets stay in `/etc/chandra.env`. Copy `chandra.env.example` there once; deploys do not touch it.
+Secrets stay in `/etc/chandra.env`. Copy `chandra.env.example` there once; deploys do not touch it. Set `TELEGRAM_USER_ID` to your numeric Telegram user id. The process answers only that user, and only in a private chat. It will not start until the variable is set.
 
 ---
 

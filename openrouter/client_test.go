@@ -1,6 +1,10 @@
 package openrouter
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 func TestIs429Code(t *testing.T) {
 	if !is429Code(float64(429)) {
@@ -11,6 +15,27 @@ func TestIs429Code(t *testing.T) {
 	}
 	if is429Code(float64(500)) {
 		t.Fatal("500 should not be 429")
+	}
+}
+
+func TestAssistantToolCallPreservesID(t *testing.T) {
+	raw := []byte(`{"role":"assistant","content":null,"tool_calls":[{"id":"call_abc","type":"function","function":{"name":"read_always","arguments":"{}"}}]}`)
+	var msg Message
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Content != "" {
+		t.Fatalf("null content should decode as empty, got %q", msg.Content)
+	}
+	if len(msg.ToolCalls) != 1 || msg.ToolCalls[0].ID != "call_abc" {
+		t.Fatalf("tool call: %+v", msg.ToolCalls)
+	}
+	out, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"tool_call_id"`) && !strings.Contains(string(out), `"id":"call_abc"`) {
+		t.Fatalf("id missing from %s", out)
 	}
 }
 

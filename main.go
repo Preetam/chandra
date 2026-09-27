@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -34,6 +33,11 @@ func main() {
 	if model == "" {
 		model = defaultOpenRouterModel
 	}
+	allowed, err := parseUserID(os.Getenv("TELEGRAM_USER_ID"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "TELEGRAM_USER_ID: %v\n", err)
+		os.Exit(1)
+	}
 
 	bot := &TelegramBot{Token: botToken}
 	llm := &openrouter.Client{
@@ -43,12 +47,13 @@ func main() {
 	}
 
 	layout := DefaultDataLayout()
-	if err := layout.EnsureDirs(); err != nil {
-		fmt.Fprintf(os.Stderr, "create data dirs: %v\n", err)
+	registry := &Registry{}
+	if err := registerBuiltinTools(registry, layout); err != nil {
+		fmt.Fprintf(os.Stderr, "register tools: %v\n", err)
 		os.Exit(1)
 	}
-	if err := ensureAlwaysMarkdown(layout); err != nil {
-		fmt.Fprintf(os.Stderr, "ensure ALWAYS.md: %v\n", err)
+	if err := layout.EnsureDirs(); err != nil {
+		fmt.Fprintf(os.Stderr, "create data dirs: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -58,124 +63,57 @@ func main() {
 		os.Exit(1)
 	}
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go runHeartbeatLoop(ctx, state, layout)
+
+	a := &app{
+		bot:      bot,
+		llm:      llm,
+		model:    model,
+		layout:   layout,
+		registry: registry,
+		allowed:  allowed,
+		state:    state,
+		root:     ctx,
+		runs:     map[string]*chatRun{},
+		queues:   map[string][]Update{},
+		gen:      map[string]int{},
+	}
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		cancel()
+	}()
 
 	slog.Info("bot running")
 
+loop:
 	for {
 		dataMu.Lock()
 		offset := state.Offset
 		dataMu.Unlock()
 
-		updatesCh := make(chan []Update, 1)
-		errCh := make(chan error, 1)
-		go func(off int64) {
-			u, err := bot.GetUpdates(off)
-			if err != nil {
-				errCh <- err
-				return
+		updates, err := bot.GetUpdates(ctx, offset)
+		if ctx.Err() != nil {
+			break
+		}
+		if err != nil {
+			slog.Error("get updates", "err", err.Error())
+			select {
+			case <-ctx.Done():
+				break loop
+			case <-time.After(2 * time.Second):
 			}
-			updatesCh <- u
-		}(offset)
-
-		var updates []Update
-		select {
-		case <-quit:
-			cancel()
-			dataMu.Lock()
-			if err := saveState(layout.State, state); err != nil {
-				fmt.Fprintf(os.Stderr, "save state: %v\n", err)
-			}
-			dataMu.Unlock()
-			fmt.Println("Stopped.")
-			return
-		case err := <-errCh:
-			fmt.Fprintf(os.Stderr, "get updates: %v\n", err)
 			continue
-		case updates = <-updatesCh:
 		}
-
 		for _, u := range updates {
-			handleUpdate(ctx, bot, state, layout, llm, model, u)
+			a.acceptUpdate(u)
 		}
 	}
-}
-
-func handleUpdate(ctx context.Context, bot *TelegramBot, state *State, layout DataLayout, llm *openrouter.Client, model string, u Update) {
-	if u.Message == nil || u.Message.Text == "" {
-		dataMu.Lock()
-		state.Offset = u.UpdateID + 1
-		_ = saveState(layout.State, state)
-		dataMu.Unlock()
-		return
-	}
-
-	dataMu.Lock()
-	defer dataMu.Unlock()
-
-	typingCtx, cancelTyping := context.WithCancel(ctx)
-	go runTypingLoop(typingCtx, bot, u.Message.Chat.ID)
-	defer cancelTyping()
-
-	chatID := strconv.FormatInt(u.Message.Chat.ID, 10)
-	thread := state.getOrInitThread(chatID)
-	thread.Msgs = append(thread.Msgs, Msg{Role: "user", Content: u.Message.Text})
-
-	if len(thread.Msgs) > maxTranscriptMsgs {
-		thread.Msgs = thread.Msgs[len(thread.Msgs)-maxTranscriptMsgs:]
-	}
-	if estimateTokens(thread) > toolCompressThreshold {
-		if err := maybeCompressToolRounds(ctx, llm, model, &thread); err != nil {
-			fmt.Fprintf(os.Stderr, "compress tool rounds: %v\n", err)
-		}
-		state.Threads[chatID] = thread
-	}
-	if estimateTokens(thread) > tokenThreshold {
-		if err := maybeSummarize(ctx, llm, model, &thread); err != nil {
-			fmt.Fprintf(os.Stderr, "summarize: %v\n", err)
-		}
-		state.Threads[chatID] = thread
-	}
-
-	env := InboundEnvelope{
-		Timestamp: time.Unix(u.Message.Date, 0),
-		ChatID:    u.Message.Chat.ID,
-		MessageID: u.Message.MessageID,
-		Sender:    senderLabel(u.Message),
-		Channel:   "telegram",
-	}
-
-	turnMsgs, reply, err := chatWithTools(ctx, llm, model, thread, loadFullMemoryContext(layout), env, layout)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		if sendErr := bot.SendMessage(u.Message.Chat.ID, formatTelegramError(err)); sendErr != nil {
-			fmt.Fprintf(os.Stderr, "send error message: %v\n", sendErr)
-		}
-		state.Offset = u.UpdateID + 1
-		_ = saveState(layout.State, state)
-		return
-	}
-
-	thread.Msgs = append(thread.Msgs, turnMsgs...)
-	state.Threads[chatID] = thread
-
-	if err := bot.SendMessage(u.Message.Chat.ID, ensureTelegramReply(reply)); err != nil {
-		fmt.Fprintf(os.Stderr, "send message: %v\n", err)
-		if sendErr := bot.SendMessage(u.Message.Chat.ID, formatTelegramError(err)); sendErr != nil {
-			fmt.Fprintf(os.Stderr, "send error message: %v\n", sendErr)
-		}
-	}
-
-	state.Offset = u.UpdateID + 1
-	if err := saveState(layout.State, state); err != nil {
-		fmt.Fprintf(os.Stderr, "save state: %v\n", err)
-		_ = bot.SendMessage(u.Message.Chat.ID, truncateTelegramText("Reply sent but failed to save state: "+err.Error(), telegramMaxMessageLen))
-	}
+	a.waitShutdown()
+	fmt.Println("Stopped.")
 }
 
 func loadState(path string) (*State, error) {

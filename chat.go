@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -19,11 +20,17 @@ const (
 	toolCompressThreshold  = 120_000
 	bytesPerToken          = 4
 	maxToolResultChars     = 32000
-	maxToolRoundLoops      = 32
+	maxToolRoundLoops      = 8
+	turnTimeout            = 3 * time.Minute
 	maxToolCompressIters   = 12
 	defaultOpenRouterModel = "nvidia/nemotron-3-nano-30b-a3b:free"
 	summarizeCompressTemp  = 0.2
 )
+
+// completer is the slice of OpenRouter the chat loop needs.
+type completer interface {
+	ChatCompletion(ctx context.Context, req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error)
+}
 
 func estimateMsgBytes(m Msg) int {
 	n := len(m.Role) + len(m.Content) + 16
@@ -194,7 +201,7 @@ func findFirstCompressibleToolBlock(msgs []Msg) (int, int, bool) {
 	return 0, 0, false
 }
 
-func summarizeToolSegmentWithLLM(ctx context.Context, client *openrouter.Client, model string, segment []Msg) (string, error) {
+func summarizeToolSegmentWithLLM(ctx context.Context, client completer, model string, segment []Msg) (string, error) {
 	var sb strings.Builder
 	for _, m := range segment {
 		sb.WriteString(msgToTranscriptLine(m))
@@ -204,7 +211,7 @@ func summarizeToolSegmentWithLLM(ctx context.Context, client *openrouter.Client,
 	resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
 		Model: model,
 		Messages: []openrouter.Message{
-			{Role: "system", Content: "You compress tool-call transcripts for the assistant's memory. Output 2–8 short sentences or bullet points. Preserve tool names, important arguments, and outcomes. Do not invent facts. No preamble."},
+			{Role: "system", Content: "You compress earlier tool-call transcripts from this conversation. Output 2–8 short sentences or bullet points. Preserve tool names, important arguments, and outcomes. Do not invent facts. No preamble."},
 			{Role: "user", Content: sb.String()},
 		},
 		Temperature: &t,
@@ -217,12 +224,12 @@ func summarizeToolSegmentWithLLM(ctx context.Context, client *openrouter.Client,
 		"role", "assistant",
 		"purpose", "compress_tools",
 		"model", model,
-		"content", clipForLog(summary),
+		"content_len", len(summary),
 	)
 	return summary, nil
 }
 
-func maybeCompressToolRounds(ctx context.Context, client *openrouter.Client, model string, thread *ChatThread) error {
+func maybeCompressToolRounds(ctx context.Context, client completer, model string, thread *ChatThread) error {
 	for iter := 0; iter < maxToolCompressIters && estimateTokens(*thread) > toolCompressThreshold; iter++ {
 		start, finalIdx, ok := findFirstCompressibleToolBlock(thread.Msgs)
 		if !ok {
@@ -245,7 +252,7 @@ func maybeCompressToolRounds(ctx context.Context, client *openrouter.Client, mod
 	return nil
 }
 
-func maybeSummarize(ctx context.Context, client *openrouter.Client, model string, thread *ChatThread) error {
+func maybeSummarize(ctx context.Context, client completer, model string, thread *ChatThread) error {
 	running := 0
 	threshold := tokenThreshold / 2
 	splitIdx := -1
@@ -287,7 +294,7 @@ func maybeSummarize(ctx context.Context, client *openrouter.Client, model string
 		"role", "assistant",
 		"purpose", "summarize_thread",
 		"model", model,
-		"content", clipForLog(summary),
+		"content_len", len(summary),
 	)
 
 	prev := ""
@@ -313,46 +320,47 @@ func formatEnvelope(env InboundEnvelope, userText string) string {
 		ts, env.ChatID, env.MessageID, env.Sender, meta, userText)
 }
 
-func buildSystemPrompt(nowTZ time.Time, memCtx string, thread ChatThread) string {
+func buildSystemPrompt(nowTZ time.Time, thread ChatThread) string {
 	sys := fmt.Sprintf(`Current date and time: %s (%s)
 
-You are Chandra, a personal assistant on Telegram. Be concise, direct, and actionable.
-Follow the standing instructions in ALWAYS.md below.
+You are Chandra, a personal assistant on Telegram. Be concise and direct.
+Use a tool when it can do the task. After tools, reply with what you found or did.
+Do not invent tool results. If a tool returns an error, say so.
 
-Every turn must end with a non-empty reply the user can read. After tools, briefly confirm what you did.
+Files:
+- Files the user sends are saved under inbox/, and the message includes that relative path.
+- send_file queues a file under the data directory for Telegram. path is relative. kind is document or photo.
 
-Memory:
-- ALWAYS.md: durable preferences and rules (read_always / append_always / write_always).
-- Daily notes under data/memories/daily (update_daily_memory / write_daily_memory / read_memories / search_memories).
-- Weekly files are created by the system by concatenating that week’s dailies (not LLM-summarized).`,
+If a tool result says confirmation is required, ask the user to reply /confirm. Do not claim the action already happened.
+The user can send /cancel to stop the current task and /reset to clear this chat.`,
 		nowTZ.Format("2006-01-02 15:04 MST"), timezone)
 
-	if memCtx != "" {
-		sys += "\n\n" + memCtx
-	}
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}
 	return sys
 }
 
-func chatWithTools(ctx context.Context, client *openrouter.Client, model string, thread ChatThread, memCtx string, env InboundEnvelope, layout DataLayout) ([]Msg, string, error) {
-	tools := allTools()
+func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry) ([]Msg, string, *PendingTool, error) {
+	tools := reg.Definitions()
 	nowTZ := time.Now().In(loadTimezone())
-	sysContent := buildSystemPrompt(nowTZ, memCtx, thread)
+	sysContent := buildSystemPrompt(nowTZ, thread)
 
 	if i := lastUserMessageIndex(thread.Msgs); i >= 0 {
 		slog.Info("llm message",
 			"role", "user",
 			"chat_id", env.ChatID,
 			"message_id", env.MessageID,
-			"sender", env.Sender,
-			"content", clipForLog(thread.Msgs[i].Content),
+			"content_len", len(thread.Msgs[i].Content),
 		)
 	}
 
 	var turnMsgs []Msg
+	var pending *PendingTool
 	for round := 0; round < maxToolRoundLoops; round++ {
+		if err := ctx.Err(); err != nil {
+			return turnMsgs, "", pending, err
+		}
 		msgs := append([]openrouter.Message{{Role: "system", Content: sysContent}},
 			append(msgsToOpenRouter(thread.Msgs, &env), msgsToOpenRouter(turnMsgs, nil)...)...)
 
@@ -363,52 +371,62 @@ func chatWithTools(ctx context.Context, client *openrouter.Client, model string,
 			ToolChoice: "auto",
 		})
 		if err != nil {
-			return nil, "", err
+			return turnMsgs, "", pending, err
 		}
 
-		choice := resp.Choices[0].Message
-		if len(choice.ToolCalls) == 0 {
-			reply := strings.TrimSpace(choice.Content)
+		choice := resp.Choices[0]
+		if len(choice.Message.ToolCalls) == 0 {
+			reply := strings.TrimSpace(choice.Message.Content)
 			slog.Info("llm message",
 				"role", "assistant",
 				"round", round,
 				"model", model,
-				"content", clipForLog(reply),
+				"content_len", len(reply),
+				"finish_reason", choice.FinishReason,
 			)
-			turnMsgs = append(turnMsgs, Msg{Role: "assistant", Content: choice.Content})
-			return turnMsgs, reply, nil
+			turnMsgs = append(turnMsgs, Msg{Role: "assistant", Content: choice.Message.Content})
+			return turnMsgs, reply, pending, nil
 		}
 
+		calls := normalizeToolCalls(choice.Message.ToolCalls)
+		for i := range calls {
+			if calls[i].ID == "" {
+				calls[i].ID = fmt.Sprintf("call_missing_%d_%d", round, i)
+			}
+		}
 		slog.Info("llm message",
 			"role", "assistant",
 			"round", round,
 			"model", model,
-			"content", clipForLog(choice.Content),
-			"tool_call_count", len(choice.ToolCalls),
+			"tool_call_count", len(calls),
 		)
-		for _, tc := range choice.ToolCalls {
-			slog.Info("llm tool call",
-				"round", round,
-				"tool_call_id", tc.ID,
-				"name", tc.Function.Name,
-				"arguments", clipForLog(tc.Function.Arguments),
-			)
-		}
-
 		turnMsgs = append(turnMsgs, Msg{
 			Role:      "assistant",
-			Content:   choice.Content,
-			ToolCalls: choice.ToolCalls,
+			Content:   choice.Message.Content,
+			ToolCalls: calls,
 		})
-		for _, tc := range choice.ToolCalls {
-			args := parseToolArgs(tc.Function.Arguments)
-			out := truncateToolResultForPersist(dispatchTool(tc.Function.Name, args, layout))
+		stopped := false
+		for _, tc := range calls {
+			var out string
+			var callErr error
+			if err := ctx.Err(); err != nil {
+				out = "Error: stopped"
+				callErr = err
+				stopped = true
+			} else {
+				out, callErr = runToolCall(ctx, reg, tc, &pending)
+				if callErr != nil && ctx.Err() != nil {
+					out = "Error: stopped"
+					stopped = true
+				}
+			}
+			out = truncateToolResultForPersist(out)
 			slog.Info("llm tool result",
 				"round", round,
 				"tool_call_id", tc.ID,
 				"name", tc.Function.Name,
-				"content", clipForLog(out),
 				"content_len", len(out),
+				"error", callErr != nil || stopped,
 			)
 			turnMsgs = append(turnMsgs, Msg{
 				Role:       "tool",
@@ -417,8 +435,47 @@ func chatWithTools(ctx context.Context, client *openrouter.Client, model string,
 				Content:    out,
 			})
 		}
+		if stopped {
+			return turnMsgs, "", pending, ctx.Err()
+		}
 	}
-	return nil, "", fmt.Errorf("tool loop exceeded %d rounds", maxToolRoundLoops)
+	return turnMsgs, "", pending, fmt.Errorf("tool loop exceeded %d rounds", maxToolRoundLoops)
+}
+
+// runToolCall executes one call, or records a confirmation instead of running it.
+// Tool failures become a string the model can read. The call is not retried.
+func runToolCall(ctx context.Context, reg *Registry, tc openrouter.ToolCall, pending **PendingTool) (string, error) {
+	tool, ok := reg.lookup(tc.Function.Name)
+	if !ok {
+		return "Error: " + clipToolErr(fmt.Errorf("unknown tool %q", tc.Function.Name)), fmt.Errorf("unknown tool")
+	}
+	if tool.Confirm {
+		args := tc.Function.Arguments
+		if strings.TrimSpace(args) == "" {
+			args = "{}"
+		}
+		*pending = &PendingTool{Name: tool.Name, Args: args}
+		return fmt.Sprintf("Confirmation required for %s. Ask the user to reply /confirm. This replaced any earlier unconfirmed action in this turn. Do not claim this already happened.", tool.Name), nil
+	}
+	out, err := reg.Call(ctx, tc.Function.Name, tc.Function.Arguments)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return "Error: timed out", err
+		}
+		if errors.Is(err, context.Canceled) {
+			return "Error: stopped", err
+		}
+		return "Error: " + clipToolErr(err), err
+	}
+	return out, nil
+}
+
+func clipToolErr(err error) string {
+	msg := strings.ReplaceAll(err.Error(), "\n", " ")
+	if len(msg) > 500 {
+		msg = msg[:500] + "…"
+	}
+	return msg
 }
 
 func clipForLog(s string) string {

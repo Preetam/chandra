@@ -1,21 +1,28 @@
 # Chandra
 
-Personal Telegram assistant powered by [OpenRouter](https://openrouter.ai).
+Personal Telegram assistant. One Go binary. It keeps a conversation per chat and can call tools.
 
 ## What it does
 
-- Chats with you on Telegram (long polling)
-- Keeps standing instructions in `ALWAYS.md`
-- Appends daily notes under `memories/daily/`
-- Heartbeat (daytime, ~hourly) rolls previous week’s dailies into `memories/weekly/` (concat only, no LLM)
+- Chats with you on Telegram, with follow-up context saved in `state.json`
+- Calls registered Go tools, then answers from their results
+- Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back
+- Answers only `TELEGRAM_USER_ID`, and only in a private chat
+
+`/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation.
+
+The built-in tool is `send_file` (a path relative to the data directory). Add another capability by registering a tool; nothing else in the bot has to change.
+
+Older `ALWAYS.md` and `memories/` files may still be in the data directory. The process does not read or delete them.
 
 ## Setup
 
 ```bash
 export TELEGRAM_BOT_TOKEN="..."
 export OPENROUTER_API_KEY="..."
+export TELEGRAM_USER_ID="..."
 # optional
-export OPENROUTER_MODEL="nvidia/nemotron-3-super-120b-a12b:free"
+export OPENROUTER_MODEL="..."
 export CHANDRA_DATA_DIR="data"
 
 go run .
@@ -25,24 +32,13 @@ go run .
 
 ```
 data/
-  state.json              # Telegram offset + chat threads
-  ALWAYS.md               # standing instructions (every turn)
-  memories/
-    daily/YYYY-MM-DD.md
-    weekly/YYYY-Www.md    # heartbeat rollup
+  state.json    # Telegram offset and chat transcripts
+  inbox/        # files received from Telegram
 ```
-
-## Tools
-
-| Tool | Purpose |
-|------|---------|
-| `read_always` / `append_always` / `write_always` | Standing instructions |
-| `update_daily_memory` / `write_daily_memory` | Daily notes |
-| `read_memories` / `search_memories` | Look things up |
 
 ## Deploy
 
-Merging to `main` runs `.github/workflows/deploy.yml`: tests, then a Linux build, then install on `sites.sfo3.infinitynorm.com`. The Actions secret `CHANDRA_DEPLOY_KEY` is an SSH key that can only run `/usr/local/sbin/chandra-deploy`. Secrets stay in `/etc/chandra.env` on the server.
+A push to `main` runs `.github/workflows/deploy.yml`: tests, then a Linux build, then install on `sites.sfo3.infinitynorm.com`. The Actions secret `CHANDRA_DEPLOY_KEY` is an SSH key that can only run `/usr/local/sbin/chandra-deploy`. Secrets stay in `/etc/chandra.env` on the server.
 
 A manual install from this checkout:
 

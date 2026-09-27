@@ -157,7 +157,7 @@ func (b *TelegramBot) sendTextPart(chatID int64, part string, replyTo int) error
 	addReply(body, replyTo)
 	err := b.postJSON("sendMessage", body)
 	if err != nil && body["parse_mode"] != nil && telegramParseFailed(err) {
-		plain := map[string]any{"chat_id": chatID, "text": part}
+		plain := map[string]any{"chat_id": chatID, "text": telegramPlain(part)}
 		addReply(plain, replyTo)
 		err = b.postJSON("sendMessage", plain)
 	}
@@ -182,11 +182,13 @@ var (
 	reTelegramBold2   = regexp.MustCompile(`\*\*([^*\n]+?)\*\*`)
 	reTelegramBold    = regexp.MustCompile(`(^|[^\pL\pN*])\*([^*\n]+?)\*`)
 	reTelegramItalic  = regexp.MustCompile(`(^|[^\pL\pN_])_([^_\n]+?)_`)
+	reTelegramMention = regexp.MustCompile(`\[\[([^\[\]|\n]+)\|([1-9][0-9]{0,18})\]\]`)
 )
 
 // telegramHTML turns a small bit of the model's markup into Telegram HTML.
 // Headings become a bold line. *bold*, **bold**, and _italic_ render. Everything else stays text.
 func telegramHTML(s string) string {
+	s, mentions := telegramHoldMentions(s)
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
 		heading := false
@@ -203,7 +205,41 @@ func telegramHTML(s string) string {
 		}
 		lines[i] = line
 	}
-	return strings.Join(lines, "\n")
+	out := strings.Join(lines, "\n")
+	for i, mention := range mentions {
+		out = strings.ReplaceAll(out, telegramMentionToken(i), mention)
+	}
+	return out
+}
+
+// telegramPlain is the text used when Telegram rejects the formatted message.
+func telegramPlain(s string) string {
+	return reTelegramMention.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reTelegramMention.FindStringSubmatch(m)
+		name := strings.TrimSpace(sub[1])
+		if name == "" {
+			return m
+		}
+		return name
+	})
+}
+
+func telegramHoldMentions(s string) (string, []string) {
+	var mentions []string
+	out := reTelegramMention.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reTelegramMention.FindStringSubmatch(m)
+		name := strings.TrimSpace(sub[1])
+		if name == "" {
+			return m
+		}
+		mentions = append(mentions, `<a href="tg://user?id=`+sub[2]+`">`+html.EscapeString(name)+`</a>`)
+		return telegramMentionToken(len(mentions) - 1)
+	})
+	return out, mentions
+}
+
+func telegramMentionToken(i int) string {
+	return "\x00M" + strconv.Itoa(i) + "\x00"
 }
 
 func telegramParseFailed(err error) bool {

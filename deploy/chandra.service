@@ -1,0 +1,20 @@
+[Unit]
+Description=Chandra Telegram bot (OpenRouter)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/chandra.env
+WorkingDirectory=/var/lib/chandra
+ExecStart=/usr/local/bin/chandra
+Restart=on-failure
+RestartSec=5
+
+# Without User=, systemd runs the process as root — avoid that. Create `chandra`
+# and chown CHANDRA_DATA_DIR (see README).
+User=chandra
+Group=chandra
+
+[Install]
+WantedBy=multi-user.target

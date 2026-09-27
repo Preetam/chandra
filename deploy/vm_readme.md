@@ -85,7 +85,7 @@ sudo systemctl restart chandra
 
 **Deploy / upgrade:** merging to `main` in `Preetam/chandra` installs the binary. The server-side receiver is `/usr/local/sbin/chandra-deploy` (see `deploy/chandra-deploy.sh`). From a checkout, `./deploy/deploy-chandra.sh` does the same install over your own SSH key.
 
-Secrets stay in `/etc/chandra.env`. Copy `chandra.env.example` there once; deploys do not touch it. Set `TELEGRAM_USER_ID` to your numeric Telegram user id. The process answers only that user, and only in a private chat. It will not start until the variable is set.
+Secrets stay in `/etc/chandra.env`. Copy `chandra.env.example` there once; deploys do not touch it. Set `TELEGRAM_USER_ID` to one or more numeric Telegram user ids, comma-separated. The process answers those users in private chats. Set `TELEGRAM_GROUP_ID` to a negative group id when they should share one group thread. It will not start until `TELEGRAM_USER_ID` is set.
 
 ---
 

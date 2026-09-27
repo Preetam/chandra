@@ -160,7 +160,7 @@ func newTestApp(t *testing.T, layout DataLayout, allowed int64, reg *Registry, l
 		model:    "test-model",
 		layout:   layout,
 		registry: reg,
-		allowed:  allowed,
+		allowed:  map[int64]struct{}{allowed: {}},
 		state:    state,
 		root:     ctx,
 		runs:     map[string]*chatRun{},
@@ -454,6 +454,75 @@ func TestUnauthorizedRejected(t *testing.T) {
 	app.acceptUpdate(group)
 	waitText(t, bot, "This bot is private.")
 	if llm.count() != 0 {
+		t.Fatalf("llm calls %d", llm.count())
+	}
+}
+
+func TestParseAccessList(t *testing.T) {
+	ids, err := parseUserIDs("7, 8")
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("ids %v err %v", ids, err)
+	}
+	if _, err := parseUserIDs(""); err == nil {
+		t.Fatal("empty list should fail")
+	}
+	if _, err := parseUserIDs("7,0"); err == nil {
+		t.Fatal("zero should fail")
+	}
+	group, err := parseGroupID("")
+	if err != nil || group != 0 {
+		t.Fatalf("empty group %d err %v", group, err)
+	}
+	group, err = parseGroupID("-100123")
+	if err != nil || group != -100123 {
+		t.Fatalf("group %d err %v", group, err)
+	}
+	if _, err := parseGroupID("99"); err == nil {
+		t.Fatal("positive group id should fail")
+	}
+}
+
+func TestGroupChatIsSharedByAllowedUsers(t *testing.T) {
+	layout := testLayout(t)
+	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+		var blob strings.Builder
+		for _, m := range req.Messages {
+			blob.WriteString(m.Content)
+			blob.WriteByte('\n')
+		}
+		if strings.Contains(blob.String(), "what color") && strings.Contains(blob.String(), "blue") {
+			return textResp("blue"), nil
+		}
+		return textResp("noted"), nil
+	}}
+	app, bot := newTestApp(t, layout, 7, nil, llm)
+	app.allowed[8] = struct{}{}
+	app.groupID = -100
+
+	first := userUpdate(1, 7, "the color is blue")
+	first.Message.Chat.ID = -100
+	first.Message.Chat.Type = "supergroup"
+	app.acceptUpdate(first)
+	waitText(t, bot, "noted")
+
+	second := userUpdate(2, 8, "what color?")
+	second.Message.Chat.ID = -100
+	second.Message.Chat.Type = "supergroup"
+	second.Message.From.Username = "wife"
+	app.acceptUpdate(second)
+	waitText(t, bot, "blue")
+
+	other := userUpdate(3, 7, "hello from another group")
+	other.Message.Chat.ID = -200
+	other.Message.Chat.Type = "group"
+	app.acceptUpdate(other)
+
+	stranger := userUpdate(4, 9, "hello")
+	stranger.Message.Chat.ID = -100
+	stranger.Message.Chat.Type = "supergroup"
+	app.acceptUpdate(stranger)
+	waitText(t, bot, "This bot is private.")
+	if llm.count() != 2 {
 		t.Fatalf("llm calls %d", llm.count())
 	}
 }

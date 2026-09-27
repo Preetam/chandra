@@ -37,7 +37,8 @@ type app struct {
 	model    string
 	layout   DataLayout
 	registry *Registry
-	allowed  int64
+	allowed  map[int64]struct{}
+	groupID  int64
 	state    *State
 	root     context.Context
 
@@ -55,6 +56,41 @@ func parseUserID(s string) (int64, error) {
 	id, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || id <= 0 {
 		return 0, fmt.Errorf("must be a positive integer")
+	}
+	return id, nil
+}
+
+// parseUserIDs reads a comma-separated allowlist. A single id still works.
+func parseUserIDs(s string) (map[int64]struct{}, error) {
+	parts := strings.Split(s, ",")
+	out := make(map[int64]struct{}, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := parseUserID(part)
+		if err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("set it to your numeric Telegram user id")
+	}
+	return out, nil
+}
+
+// parseGroupID reads the shared group chat. Empty means private chats only.
+// A Telegram group id is negative.
+func parseGroupID(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id >= 0 {
+		return 0, fmt.Errorf("must be the negative group chat id")
 	}
 	return id, nil
 }
@@ -105,7 +141,7 @@ func (a *app) acceptUpdate(u Update) {
 			userID = msg.From.ID
 		}
 		dataMu.Unlock()
-		slog.Info("rejected update", "user_id", userID, "chat_type", msg.Chat.Type)
+		slog.Info("rejected update", "user_id", userID, "chat_id", chatID, "chat_type", msg.Chat.Type)
 		_ = a.bot.SendMessage(chatID, "This bot is private.")
 		return
 	}
@@ -142,10 +178,20 @@ func (a *app) acceptUpdate(u Update) {
 }
 
 func (a *app) allowedMessage(msg *Message) bool {
-	if msg.Chat.Type != "private" || msg.From == nil {
+	if msg.From == nil {
 		return false
 	}
-	return msg.From.ID == a.allowed
+	if _, ok := a.allowed[msg.From.ID]; !ok {
+		return false
+	}
+	switch msg.Chat.Type {
+	case "private":
+		return true
+	case "group", "supergroup":
+		return a.groupID != 0 && msg.Chat.ID == a.groupID
+	default:
+		return false
+	}
 }
 
 func (a *app) cancelChatLocked(chatKey string, chatID int64) {

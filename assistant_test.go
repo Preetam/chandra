@@ -1036,6 +1036,25 @@ func TestOversizedPhotoIsRefused(t *testing.T) {
 	}
 }
 
+func TestSavedPhotoPathIsShownWithoutImageRel(t *testing.T) {
+	root := t.TempDir()
+	inbox := filepath.Join(root, "inbox")
+	if err := os.MkdirAll(inbox, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inbox, "320-photo.jpg"), tinyJPEG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []Msg{{
+		Role:    "user",
+		Content: "Can you see this\n\nAttached file saved at inbox/320-photo.jpg.",
+	}}
+	out := msgsToOpenRouter(msgs, root, 0)
+	if len(out[0].Images) != 1 || !strings.HasPrefix(out[0].Images[0].URL, "data:image/jpeg;base64,") {
+		t.Fatalf("saved photo was not attached: %+v", out[0].Images)
+	}
+}
+
 func TestOldImageIsNotResent(t *testing.T) {
 	root := t.TempDir()
 	inbox := filepath.Join(root, "inbox")

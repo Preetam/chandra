@@ -282,7 +282,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 		return
 	}
 
-	text, attachRel, attachMIME, err := a.userText(ctx, u.Message)
+	text, saved, err := a.userText(ctx, u.Message)
 	if err != nil {
 		switch {
 		case errors.Is(err, context.Canceled):
@@ -299,7 +299,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 		}
 		return
 	}
-	if (strings.TrimSpace(text) == "" && attachRel == "") || !a.stillCurrent(chatKey, gen) {
+	if (strings.TrimSpace(text) == "" && saved.Rel == "") || !a.stillCurrent(chatKey, gen) {
 		return
 	}
 
@@ -310,7 +310,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	thread := a.state.getOrInitThread(chatKey)
 	thread.Pending = nil
-	thread.Msgs = append(thread.Msgs, userMessage(u.Message, text, attachRel, attachMIME))
+	thread.Msgs = append(thread.Msgs, userMessage(u.Message, text, saved))
 	if len(thread.Msgs) > maxTranscriptMsgs {
 		thread.Msgs = thread.Msgs[len(thread.Msgs)-maxTranscriptMsgs:]
 	}
@@ -395,7 +395,7 @@ func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update)
 	thread := a.state.getOrInitThread(chatKey)
 	pending := thread.Pending
 	thread.Pending = nil
-	thread.Msgs = append(thread.Msgs, userMessage(u.Message, strings.TrimSpace(messageText(u.Message)), "", ""))
+	thread.Msgs = append(thread.Msgs, userMessage(u.Message, strings.TrimSpace(messageText(u.Message)), savedFile{}))
 	a.state.Threads[chatKey] = thread
 	if err := saveState(a.layout.State, a.state); err != nil {
 		thread.Pending = pending
@@ -481,7 +481,14 @@ func (a *app) deliver(ctx context.Context, chatID int64, text string, files []Ou
 	}
 }
 
-func userMessage(m *Message, text, attachRel, attachMIME string) Msg {
+type savedFile struct {
+	Rel  string
+	MIME string
+	Name string
+	Size int64
+}
+
+func userMessage(m *Message, text string, saved savedFile) Msg {
 	msg := Msg{
 		Role:       "user",
 		Content:    text,
@@ -489,11 +496,13 @@ func userMessage(m *Message, text, attachRel, attachMIME string) Msg {
 		ChatID:     m.Chat.ID,
 		MessageID:  m.MessageID,
 		Time:       time.Unix(m.Date, 0).UTC().Format(time.RFC3339),
-		AttachRel:  attachRel,
-		AttachMIME: attachMIME,
+		AttachRel:  saved.Rel,
+		AttachMIME: saved.MIME,
+		AttachName: saved.Name,
+		AttachSize: saved.Size,
 	}
-	if attachMIME != "" {
-		msg.ImageRel = attachRel
+	if isViewableImageMIME(saved.MIME) {
+		msg.ImageRel = saved.Rel
 	}
 	if m.From != nil {
 		msg.SenderID = m.From.ID
@@ -554,24 +563,23 @@ var (
 )
 
 // userText saves an attachment under inbox/. The text is the caption only.
-// rel is the inbox-relative path, and mime is set when the file is a viewable image.
-func (a *app) userText(ctx context.Context, msg *Message) (text, rel, mime string, err error) {
+func (a *app) userText(ctx context.Context, msg *Message) (text string, saved savedFile, err error) {
 	text = strings.TrimSpace(messageText(msg))
 	att, ok := attachmentOf(msg)
 	if !ok {
-		return text, "", "", nil
+		return text, savedFile{}, nil
 	}
 	if att.TooBig {
-		return "", "", "", errPhotoTooLarge
+		return "", savedFile{}, errPhotoTooLarge
 	}
 	if att.Size > maxOutboundBytes {
-		return "", "", "", fmt.Errorf("file is too large")
+		return "", savedFile{}, fmt.Errorf("file is too large")
 	}
 	if msg.Document != nil && documentLooksLikeImage(msg.Document) && att.Size > maxImageBytes {
-		return "", "", "", errImageTooLarge
+		return "", savedFile{}, errImageTooLarge
 	}
 	if err = a.layout.EnsureDirs(); err != nil {
-		return "", "", "", err
+		return "", savedFile{}, err
 	}
 	name := inboundName(msg.MessageID, att.Name)
 	dest := filepath.Join(a.layout.Inbox, name)
@@ -580,19 +588,26 @@ func (a *app) userText(ctx context.Context, msg *Message) (text, rel, mime strin
 		limit = maxImageBytes
 	}
 	if err = a.bot.DownloadFile(ctx, att.FileID, dest, limit); err != nil {
-		return "", "", "", err
+		return "", savedFile{}, err
 	}
-	rel = "inbox/" + name
+	saved = savedFile{Rel: "inbox/" + name, Name: name}
+	if fi, statErr := os.Stat(dest); statErr == nil {
+		saved.Size = fi.Size()
+	}
 	if detected, mimeErr := visionMIME(dest); mimeErr == nil {
-		return text, rel, detected, nil
+		saved.MIME = detected
+		return text, saved, nil
 	}
 	if msg.Document != nil && documentLooksLikeImage(msg.Document) {
 		if fi, statErr := os.Stat(dest); statErr == nil && fi.Size() > maxImageBytes {
 			_ = os.Remove(dest)
-			return "", "", "", errImageTooLarge
+			return "", savedFile{}, errImageTooLarge
 		}
 	}
-	return text, rel, "", nil
+	if msg.Document != nil && !strings.HasPrefix(strings.ToLower(msg.Document.MimeType), "image/") {
+		saved.MIME = msg.Document.MimeType
+	}
+	return text, saved, nil
 }
 
 func (a *app) stillCurrent(chatKey string, gen int) bool {

@@ -60,6 +60,27 @@ func TestMessageImageContentMarshalsAsParts(t *testing.T) {
 	}
 }
 
+func TestMessagePDFContentMarshalsAsFilePart(t *testing.T) {
+	msg := Message{Role: "tool", Content: "PDF is attached.", Files: []FileInput{{
+		Filename: "a.pdf",
+		DataURL:  "data:application/pdf;base64,JVBERg==",
+	}}}
+	out, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"type":"file"`) || !strings.Contains(string(out), `"file_data"`) {
+		t.Fatalf("file part missing: %s", out)
+	}
+	var back Message
+	if err := json.Unmarshal(out, &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back.Files) != 1 || back.Files[0].Filename != "a.pdf" {
+		t.Fatalf("round trip %+v", back)
+	}
+}
+
 func TestIsRateLimitHTTP(t *testing.T) {
 	if !isRateLimitHTTP(429, nil) {
 		t.Fatal("http 429")

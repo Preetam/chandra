@@ -92,6 +92,9 @@ func registerBuiltinTools(r *Registry, layout DataLayout) error {
 	if err := registerAlwaysTools(r, layout.AlwaysMD); err != nil {
 		return err
 	}
+	if err := registerReadFile(r, layout.Root); err != nil {
+		return err
+	}
 	return registerSendFile(r, layout)
 }
 

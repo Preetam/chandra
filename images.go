@@ -8,6 +8,8 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -128,6 +130,44 @@ func splitLegacyAttachment(content string) (caption, rel string, ok bool) {
 		return "", "", false
 	}
 	return strings.TrimSpace(content[:i]), rel, true
+}
+
+func isViewableImageMIME(mime string) bool {
+	switch strings.ToLower(mime) {
+	case "image/jpeg", "image/png", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
+
+// attachmentLabel is the name, mime, and size shown on an <attachment> tag.
+// Size is read from disk when the message did not store it.
+func attachmentLabel(m Msg, root, rel string) (name, mime, size string) {
+	name = m.AttachName
+	if name == "" {
+		name = filepath.Base(rel)
+	}
+	if name == "." || name == "/" {
+		name = ""
+	}
+	mime = m.AttachMIME
+	if m.AttachSize > 0 {
+		size = strconv.FormatInt(m.AttachSize, 10)
+		return name, mime, size
+	}
+	if root == "" {
+		return name, mime, ""
+	}
+	abs, err := resolveDataFile(root, rel)
+	if err != nil {
+		return name, mime, ""
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		return name, mime, ""
+	}
+	return name, mime, strconv.FormatInt(fi.Size(), 10)
 }
 
 func imageDataURL(root, rel string) (string, bool) {

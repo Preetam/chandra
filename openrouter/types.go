@@ -24,24 +24,37 @@ type Message struct {
 	Role       string       `json:"role"`
 	Content    string       `json:"content,omitempty"`
 	Images     []ImageInput `json:"-"`
+	Files      []FileInput  `json:"-"`
 	Name       string       `json:"name,omitempty"`
 	ToolCalls  []ToolCall   `json:"tool_calls,omitempty"`
 	ToolCallID string       `json:"tool_call_id,omitempty"`
 }
 
-// ImageInput is one image attached to a user message. URL is an https URL or a data URL.
+// ImageInput is one image attached to a message. URL is an https URL or a data URL.
 type ImageInput struct {
 	URL string
+}
+
+// FileInput is a PDF attached to a message. DataURL is a data:application/pdf URL.
+type FileInput struct {
+	Filename string
+	DataURL  string
 }
 
 type contentPart struct {
 	Type     string    `json:"type"`
 	Text     string    `json:"text,omitempty"`
 	ImageURL *imageURL `json:"image_url,omitempty"`
+	File     *filePart `json:"file,omitempty"`
 }
 
 type imageURL struct {
 	URL string `json:"url"`
+}
+
+type filePart struct {
+	Filename string `json:"filename"`
+	FileData string `json:"file_data"`
 }
 
 // MarshalJSON sends Content as a string, or as text plus image parts when Images is set.
@@ -58,13 +71,16 @@ func (m Message) MarshalJSON() ([]byte, error) {
 		ToolCalls:  m.ToolCalls,
 		ToolCallID: m.ToolCallID,
 	}
-	if len(m.Images) > 0 {
-		parts := make([]contentPart, 0, 1+len(m.Images))
+	if len(m.Images) > 0 || len(m.Files) > 0 {
+		parts := make([]contentPart, 0, 1+len(m.Images)+len(m.Files))
 		if m.Content != "" {
 			parts = append(parts, contentPart{Type: "text", Text: m.Content})
 		}
 		for _, img := range m.Images {
 			parts = append(parts, contentPart{Type: "image_url", ImageURL: &imageURL{URL: img.URL}})
+		}
+		for _, f := range m.Files {
+			parts = append(parts, contentPart{Type: "file", File: &filePart{Filename: f.Filename, FileData: f.DataURL}})
 		}
 		payload.Content = parts
 	} else if m.Content != "" {
@@ -91,6 +107,7 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 	m.ToolCallID = wire.ToolCallID
 	m.Content = ""
 	m.Images = nil
+	m.Files = nil
 	if len(wire.Content) == 0 || string(wire.Content) == "null" {
 		return nil
 	}
@@ -109,6 +126,9 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 			}
 			if p.Type == "image_url" && p.ImageURL != nil && p.ImageURL.URL != "" {
 				m.Images = append(m.Images, ImageInput{URL: p.ImageURL.URL})
+			}
+			if p.Type == "file" && p.File != nil && p.File.FileData != "" {
+				m.Files = append(m.Files, FileInput{Filename: p.File.Filename, DataURL: p.File.FileData})
 			}
 		}
 		m.Content = strings.Join(texts, "\n")

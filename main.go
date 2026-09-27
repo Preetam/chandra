@@ -61,6 +61,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "create data dirs: %v\n", err)
 		os.Exit(1)
 	}
+	if err := ensureAlwaysMarkdown(layout.AlwaysMD); err != nil {
+		fmt.Fprintf(os.Stderr, "ensure ALWAYS.md: %v\n", err)
+		os.Exit(1)
+	}
 
 	state, err := loadState(layout.State)
 	if err != nil {

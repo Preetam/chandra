@@ -129,9 +129,10 @@ func testLayout(t *testing.T) DataLayout {
 	t.Helper()
 	root := t.TempDir()
 	layout := DataLayout{
-		Root:  root,
-		State: filepath.Join(root, "state.json"),
-		Inbox: filepath.Join(root, "inbox"),
+		Root:     root,
+		State:    filepath.Join(root, "state.json"),
+		Inbox:    filepath.Join(root, "inbox"),
+		AlwaysMD: filepath.Join(root, "ALWAYS.md"),
 	}
 	if err := layout.EnsureDirs(); err != nil {
 		t.Fatal(err)
@@ -195,7 +196,7 @@ func TestToolResultKeepsCallID(t *testing.T) {
 	}
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "say hi"}}}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 1, Sender: "p", Channel: "telegram"}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg)
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestToolErrorIsReturnedToModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg)
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +261,7 @@ func TestInvalidToolArgsAreNotRetried(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg)
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +291,7 @@ func TestToolLoopBound(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg)
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "")
 	if err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("err %v", err)
 	}
@@ -306,13 +307,13 @@ func TestFollowUpKeepsContext(t *testing.T) {
 	reg := &Registry{}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 9, MessageID: 1, Sender: "p", Channel: "telegram"}
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "the color is blue"}}}
-	msgs, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg)
+	msgs, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	thread.Msgs = append(thread.Msgs, msgs...)
 	thread.Msgs = append(thread.Msgs, Msg{Role: "user", Content: "what color?"})
-	_, _, _, err = chatWithTools(context.Background(), llm, "m", thread, env, reg)
+	_, _, _, err = chatWithTools(context.Background(), llm, "m", thread, env, reg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +340,7 @@ func TestConfirmDoesNotRunUntilCommand(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, reply, pending, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "buy tea"}}}, InboundEnvelope{Timestamp: time.Now()}, reg)
+	_, reply, pending, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "buy tea"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,11 +364,13 @@ func TestBuiltinToolsRegistered(t *testing.T) {
 	for _, d := range reg.Definitions() {
 		names[d.Function.Name] = true
 	}
-	if !names["send_file"] {
-		t.Fatalf("missing send_file in %v", names)
+	for _, name := range []string{"send_file", "read_always", "write_always"} {
+		if !names[name] {
+			t.Fatalf("missing %s in %v", name, names)
+		}
 	}
-	if names["update_daily_memory"] || names["read_always"] {
-		t.Fatalf("memory tools still registered: %v", names)
+	if names["update_daily_memory"] {
+		t.Fatalf("daily memory tool still registered: %v", names)
 	}
 }
 
@@ -524,6 +527,17 @@ func TestGroupChatIsSharedByAllowedUsers(t *testing.T) {
 	waitText(t, bot, "This bot is private.")
 	if llm.count() != 2 {
 		t.Fatalf("llm calls %d", llm.count())
+	}
+	var saw strings.Builder
+	for _, m := range llm.reqs[1].Messages {
+		saw.WriteString(m.Content)
+		saw.WriteByte('\n')
+	}
+	if !strings.Contains(saw.String(), `sender="preetam"`) || !strings.Contains(saw.String(), `sender="wife"`) {
+		t.Fatalf("senders missing: %s", saw.String())
+	}
+	if !strings.Contains(saw.String(), `sender_id="7"`) || !strings.Contains(saw.String(), `sender_id="8"`) {
+		t.Fatalf("sender ids missing: %s", saw.String())
 	}
 }
 
@@ -857,6 +871,40 @@ func TestInboundNameStripsPath(t *testing.T) {
 	}
 }
 
+func TestAlwaysLoadedAndReplaced(t *testing.T) {
+	layout := testLayout(t)
+	if err := os.WriteFile(layout.AlwaysMD, []byte("be brief"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := &Registry{}
+	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
+		t.Fatal(err)
+	}
+	prompt := buildSystemPrompt(time.Now(), ChatThread{}, loadAlways(layout.AlwaysMD))
+	if !strings.Contains(prompt, "<always>") || !strings.Contains(prompt, "be brief") {
+		t.Fatal(prompt)
+	}
+	if _, err := reg.Call(context.Background(), "write_always", `{"content":"prefer lists"}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "prefer lists" {
+		t.Fatalf("got %q", got)
+	}
+	if err := ensureAlwaysMarkdown(layout.AlwaysMD); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "prefer lists" {
+		t.Fatalf("ensure overwrote the file: %q", got)
+	}
+}
+
+func TestWrapUserMessageEscapes(t *testing.T) {
+	out := wrapUserMessage(Msg{Sender: `a"b`, Content: "1 < 2", SenderID: 7})
+	if !strings.Contains(out, `sender="a&quot;b"`) || !strings.Contains(out, "1 &lt; 2") || !strings.HasSuffix(out, "</message>") {
+		t.Fatal(out)
+	}
+}
+
 func TestToolTimeoutReportedToModel(t *testing.T) {
 	old := toolExecTimeout
 	toolExecTimeout = 20 * time.Millisecond
@@ -873,7 +921,7 @@ func TestToolTimeoutReportedToModel(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg)
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "")
 	if err != nil {
 		t.Fatal(err)
 	}

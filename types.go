@@ -30,12 +30,18 @@ type PendingTool struct {
 
 // Msg mirrors OpenRouter chat messages: user/assistant text, assistant tool_calls,
 // or tool results (role "tool" with tool_call_id).
+// Sender fields are kept on user messages so later turns still know who spoke.
 type Msg struct {
 	Role       string                `json:"role"`
 	Content    string                `json:"content,omitempty"`
 	ToolCalls  []openrouter.ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string                `json:"tool_call_id,omitempty"`
 	Name       string                `json:"name,omitempty"`
+	Sender     string                `json:"sender,omitempty"`
+	SenderID   int64                 `json:"sender_id,omitempty"`
+	ChatID     int64                 `json:"chat_id,omitempty"`
+	MessageID  int                   `json:"message_id,omitempty"`
+	Time       string                `json:"time,omitempty"`
 }
 
 func (s *State) getOrInitThread(chatID string) ChatThread {

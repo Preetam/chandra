@@ -103,20 +103,31 @@ func imageRelOf(m Msg) string {
 	if m.ImageRel != "" {
 		return m.ImageRel
 	}
-	const marker = "Attached file saved at "
-	i := strings.LastIndex(m.Content, marker)
-	if i < 0 {
-		return ""
+	if m.AttachRel != "" {
+		return m.AttachRel
 	}
-	rel := m.Content[i+len(marker):]
+	_, rel, ok := splitLegacyAttachment(m.Content)
+	if ok {
+		return rel
+	}
+	return ""
+}
+
+func splitLegacyAttachment(content string) (caption, rel string, ok bool) {
+	const marker = "Attached file saved at "
+	i := strings.LastIndex(content, marker)
+	if i < 0 {
+		return "", "", false
+	}
+	rel = content[i+len(marker):]
 	if n := strings.IndexAny(rel, "\n\r"); n >= 0 {
 		rel = rel[:n]
 	}
 	rel = strings.TrimSpace(strings.TrimRight(rel, "."))
 	if !strings.HasPrefix(rel, "inbox/") || strings.Contains(rel, "..") || strings.Contains(rel, `\`) {
-		return ""
+		return "", "", false
 	}
-	return rel
+	return strings.TrimSpace(content[:i]), rel, true
 }
 
 func imageDataURL(root, rel string) (string, bool) {

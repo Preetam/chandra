@@ -328,8 +328,33 @@ func wrapUserMessage(m Msg) string {
 		writeAttr(&b, "message_id", strconv.Itoa(m.MessageID))
 	}
 	writeAttr(&b, "time", m.Time)
-	b.WriteString(">\n")
-	b.WriteString(xmlEscape(m.Content))
+	b.WriteString(">")
+
+	caption := m.Content
+	rel := m.AttachRel
+	if rel == "" {
+		rel = m.ImageRel
+	}
+	if rel == "" {
+		if c, legacy, ok := splitLegacyAttachment(m.Content); ok {
+			caption = c
+			rel = legacy
+		}
+	}
+	if rel != "" {
+		if strings.TrimSpace(caption) != "" {
+			b.WriteString("\n<caption>")
+			b.WriteString(xmlEscape(caption))
+			b.WriteString("</caption>")
+		}
+		b.WriteString("\n<attachment")
+		writeAttr(&b, "path", rel)
+		writeAttr(&b, "mime", m.AttachMIME)
+		b.WriteString("/>")
+	} else if caption != "" {
+		b.WriteString("\n")
+		b.WriteString(xmlEscape(caption))
+	}
 	b.WriteString("\n</message>")
 	return b.String()
 }
@@ -363,13 +388,14 @@ Do not invent tool results. If a tool returns an error, say so.
 
 People:
 Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. The last <message> is the one to answer.
+A file is an <attachment path="inbox/..."> element. Its caption is in <caption>.
 
 Standing instructions:
 ALWAYS.md is loaded below on every turn.
 read_always returns the file. write_always replaces the entire file; pass the full text you want kept.
 
 Files:
-- Files the user sends are saved under inbox/, and the message includes that relative path.
+- Files the user sends are saved under inbox/. The path is the <attachment> path attribute.
 - A recent JPEG, PNG, or GIF is attached to its <message>. After a few more messages, only that text remains.
 - send_file queues a file under the data directory for Telegram. path is relative. kind is document or photo.
 

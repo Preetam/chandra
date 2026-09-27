@@ -140,21 +140,18 @@ func normalizeToolCalls(tcs []openrouter.ToolCall) []openrouter.ToolCall {
 
 // msgsToOpenRouter converts stored messages. User messages are wrapped in
 // <message> so the model sees who sent each one. Image bytes are attached only
-// for messages at or after keepFrom; older images stay as the inbox path in the text.
-func msgsToOpenRouter(msgs []Msg, imageRoot string, keepFrom int) []openrouter.Message {
+// for messages at or after keepFrom. PDF bytes are attached only for messages
+// at or after pdfFrom, which is the start of the current turn.
+func msgsToOpenRouter(msgs []Msg, imageRoot string, keepFrom, pdfFrom int) []openrouter.Message {
 	out := make([]openrouter.Message, 0, len(msgs))
 	for i, m := range msgs {
 		content := m.Content
 		if m.Role == "user" {
-			content = wrapUserMessage(m)
+			content = wrapUserMessage(m, imageRoot)
 		}
 		om := openrouter.Message{Role: m.Role, Content: content}
-		if m.Role == "user" && i >= keepFrom && imageRoot != "" {
-			if rel := imageRelOf(m); rel != "" {
-				if url, ok := imageDataURL(imageRoot, rel); ok {
-					om.Images = []openrouter.ImageInput{{URL: url}}
-				}
-			}
+		if imageRoot != "" {
+			attachViewable(&om, m, imageRoot, i >= keepFrom, i >= pdfFrom)
 		}
 		if len(m.ToolCalls) > 0 {
 			om.ToolCalls = normalizeToolCalls(m.ToolCalls)
@@ -314,7 +311,37 @@ func maybeSummarize(ctx context.Context, client completer, model string, thread 
 	return nil
 }
 
-func wrapUserMessage(m Msg) string {
+func attachViewable(om *openrouter.Message, m Msg, root string, images, pdfs bool) {
+	if m.Role != "user" && m.Role != "tool" {
+		return
+	}
+	if m.Role == "user" && !images {
+		return
+	}
+	rel := m.AttachRel
+	if m.Role == "user" {
+		rel = imageRelOf(m)
+	} else if rel == "" {
+		rel = m.ImageRel
+	}
+	if rel == "" {
+		return
+	}
+	mime := m.AttachMIME
+	if images && (m.Role == "user" || isViewableImageMIME(mime)) {
+		if url, ok := imageDataURL(root, rel); ok {
+			om.Images = append(om.Images, openrouter.ImageInput{URL: url})
+			return
+		}
+	}
+	if pdfs && mime == "application/pdf" {
+		if name, url, ok := pdfDataURL(root, rel); ok {
+			om.Files = append(om.Files, openrouter.FileInput{Filename: name, DataURL: url})
+		}
+	}
+}
+
+func wrapUserMessage(m Msg, root string) string {
 	var b strings.Builder
 	b.WriteString("<message")
 	writeAttr(&b, "sender", m.Sender)
@@ -347,9 +374,12 @@ func wrapUserMessage(m Msg) string {
 			b.WriteString(xmlEscape(caption))
 			b.WriteString("</caption>")
 		}
+		name, mime, size := attachmentLabel(m, root, rel)
 		b.WriteString("\n<attachment")
 		writeAttr(&b, "path", rel)
-		writeAttr(&b, "mime", m.AttachMIME)
+		writeAttr(&b, "name", name)
+		writeAttr(&b, "mime", mime)
+		writeAttr(&b, "size", size)
 		b.WriteString("/>")
 	} else if caption != "" {
 		b.WriteString("\n")
@@ -388,15 +418,16 @@ Do not invent tool results. If a tool returns an error, say so.
 
 People:
 Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. The last <message> is the one to answer.
-A file is an <attachment path="inbox/..."> element. Its caption is in <caption>.
+A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> element. Its caption is in <caption>.
 
 Standing instructions:
 ALWAYS.md is loaded below on every turn.
 read_always returns the file. write_always replaces the entire file; pass the full text you want kept.
 
 Files:
-- Files the user sends are saved under inbox/. The path is the <attachment> path attribute.
-- A recent JPEG, PNG, or GIF is attached to its <message>. After a few more messages, only that text remains.
+- Files the user sends are saved under inbox/. The <attachment> element has the path, name, mime, and size.
+- A recent JPEG, PNG, or GIF is attached to its <message>. After a few more messages, only the tag remains.
+- read_file reads a path under the data directory. Text comes back as text and may be truncated. A JPEG, PNG, GIF, or PDF is attached to that tool result. Call it again to see an older image or a PDF. Other files are not readable.
 - send_file queues a file under the data directory for Telegram. path is relative. kind is document or photo.
 
 If a tool result says confirmation is required, ask the user to reply /confirm. Do not claim the action already happened.
@@ -438,7 +469,7 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 			keepFrom = 0
 		}
 		msgs := append([]openrouter.Message{{Role: "system", Content: sysContent}},
-			msgsToOpenRouter(history, imageRoot, keepFrom)...)
+			msgsToOpenRouter(history, imageRoot, keepFrom, len(thread.Msgs))...)
 
 		resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
 			Model:      model,
@@ -485,15 +516,22 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 		for _, tc := range calls {
 			var out string
 			var callErr error
+			var viewed viewedFile
+			sawFile := false
 			if err := ctx.Err(); err != nil {
 				out = "Error: stopped"
 				callErr = err
 				stopped = true
 			} else {
-				out, callErr = runToolCall(ctx, reg, tc, &pending)
+				sink := &viewSink{}
+				out, callErr = runToolCall(withViewSink(ctx, sink), reg, tc, &pending)
 				if callErr != nil && ctx.Err() != nil {
 					out = "Error: stopped"
 					stopped = true
+				}
+				if callErr == nil && !stopped && sink.ok {
+					viewed = sink.file
+					sawFile = true
 				}
 			}
 			out = truncateToolResultForPersist(out)
@@ -504,12 +542,20 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 				"content_len", len(out),
 				"error", callErr != nil || stopped,
 			)
-			turnMsgs = append(turnMsgs, Msg{
+			toolMsg := Msg{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				Name:       tc.Function.Name,
 				Content:    out,
-			})
+			}
+			if sawFile {
+				toolMsg.AttachRel = viewed.Rel
+				toolMsg.AttachMIME = viewed.MIME
+				if isViewableImageMIME(viewed.MIME) {
+					toolMsg.ImageRel = viewed.Rel
+				}
+			}
+			turnMsgs = append(turnMsgs, toolMsg)
 		}
 		if stopped {
 			return turnMsgs, "", pending, ctx.Err()

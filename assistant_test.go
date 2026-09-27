@@ -378,7 +378,7 @@ func TestBuiltinToolsRegistered(t *testing.T) {
 	for _, d := range reg.Definitions() {
 		names[d.Function.Name] = true
 	}
-	for _, name := range []string{"send_file", "read_always", "write_always"} {
+	for _, name := range []string{"send_file", "read_file", "read_always", "write_always"} {
 		if !names[name] {
 			t.Fatalf("missing %s in %v", name, names)
 		}
@@ -913,7 +913,7 @@ func TestAlwaysLoadedAndReplaced(t *testing.T) {
 }
 
 func TestWrapUserMessageEscapes(t *testing.T) {
-	out := wrapUserMessage(Msg{Sender: `a"b`, Content: "1 < 2", SenderID: 7})
+	out := wrapUserMessage(Msg{Sender: `a"b`, Content: "1 < 2", SenderID: 7}, "")
 	if !strings.Contains(out, `sender="a&quot;b"`) || !strings.Contains(out, "1 &lt; 2") || !strings.HasSuffix(out, "</message>") {
 		t.Fatal(out)
 	}
@@ -926,16 +926,18 @@ func TestWrapAttachmentAndCaption(t *testing.T) {
 	out := wrapUserMessage(Msg{
 		Content:    "Can you see this",
 		AttachRel:  "inbox/320-photo.jpg",
+		AttachName: "320-photo.jpg",
 		AttachMIME: "image/jpeg",
-	})
+		AttachSize: 72545,
+	}, "")
 	if !strings.Contains(out, "<caption>Can you see this</caption>") {
 		t.Fatal(out)
 	}
-	if !strings.Contains(out, `<attachment path="inbox/320-photo.jpg" mime="image/jpeg"/>`) {
+	if !strings.Contains(out, `<attachment path="inbox/320-photo.jpg" name="320-photo.jpg" mime="image/jpeg" size="72545"/>`) {
 		t.Fatal(out)
 	}
-	legacy := wrapUserMessage(Msg{Content: "Can you see this\n\nAttached file saved at inbox/320-photo.jpg."})
-	if !strings.Contains(legacy, "<caption>Can you see this</caption>") || !strings.Contains(legacy, `<attachment path="inbox/320-photo.jpg"/>`) {
+	legacy := wrapUserMessage(Msg{Content: "Can you see this\n\nAttached file saved at inbox/320-photo.jpg."}, "")
+	if !strings.Contains(legacy, "<caption>Can you see this</caption>") || !strings.Contains(legacy, `<attachment path="inbox/320-photo.jpg" name="320-photo.jpg"/>`) {
 		t.Fatal(legacy)
 	}
 	if strings.Contains(legacy, "Attached file saved at") {
@@ -1073,7 +1075,7 @@ func TestSavedPhotoPathIsShownWithoutImageRel(t *testing.T) {
 		Role:    "user",
 		Content: "Can you see this\n\nAttached file saved at inbox/320-photo.jpg.",
 	}}
-	out := msgsToOpenRouter(msgs, root, 0)
+	out := msgsToOpenRouter(msgs, root, 0, len(msgs))
 	if len(out[0].Images) != 1 || !strings.HasPrefix(out[0].Images[0].URL, "data:image/jpeg;base64,") {
 		t.Fatalf("saved photo was not attached: %+v", out[0].Images)
 	}
@@ -1093,14 +1095,14 @@ func TestOldImageIsNotResent(t *testing.T) {
 	for i := 1; i < len(msgs); i++ {
 		msgs[i] = Msg{Role: "user", Content: fmt.Sprintf("later %d", i)}
 	}
-	out := msgsToOpenRouter(msgs, root, len(msgs)-imageAttachWindow)
+	out := msgsToOpenRouter(msgs, root, len(msgs)-imageAttachWindow, len(msgs))
 	if len(out[0].Images) != 0 {
 		t.Fatal("old image was attached")
 	}
 	if !strings.Contains(out[0].Content, "see this") {
 		t.Fatal(out[0].Content)
 	}
-	recent := msgsToOpenRouter(msgs[:1], root, 0)
+	recent := msgsToOpenRouter(msgs[:1], root, 0, len(msgs))
 	if len(recent[0].Images) != 1 {
 		t.Fatal("recent image was not attached")
 	}
@@ -1140,5 +1142,95 @@ func TestImageStaysThroughToolRound(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("image dropped during the tool round")
+	}
+}
+
+func TestReadFileTextAndBinary(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	big := bytes.Repeat([]byte("a"), maxReadTextBytes+10)
+	if err := os.WriteFile(filepath.Join(root, "big.txt"), big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "blob.bin"), []byte{0, 1, 2, 3}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := &Registry{}
+	if err := registerReadFile(reg, root); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Call(context.Background(), "read_file", `{"path":"note.txt"}`)
+	if err != nil || got != "hello" {
+		t.Fatalf("text %q %v", got, err)
+	}
+	got, err = reg.Call(context.Background(), "read_file", `{"path":"big.txt"}`)
+	if err != nil || !strings.Contains(got, "truncated") || len(got) > maxToolResultChars {
+		t.Fatalf("truncated %d %q %v", len(got), got[len(got)-40:], err)
+	}
+	got, err = reg.Call(context.Background(), "read_file", `{"path":"blob.bin"}`)
+	if err != nil || !strings.Contains(got, "not text") {
+		t.Fatalf("binary %q %v", got, err)
+	}
+	if _, err := reg.Call(context.Background(), "read_file", `{"path":"../note.txt"}`); err == nil {
+		t.Fatal("accepted a path outside the data directory")
+	}
+}
+
+func TestReadFileImageIsAttachedOnTheNextRequest(t *testing.T) {
+	layout := testLayout(t)
+	if err := os.WriteFile(filepath.Join(layout.Inbox, "1-photo.jpg"), tinyJPEG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := &Registry{}
+	if err := registerReadFile(reg, layout.Root); err != nil {
+		t.Fatal(err)
+	}
+	llm := &scriptLLM{fn: toolThenText("call_read", "read_file", `{"path":"inbox/1-photo.jpg"}`, "a red pixel")}
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what is in the photo?"}}}
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", layout.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "a red pixel" {
+		t.Fatalf("reply %q", reply)
+	}
+	var tool *openrouter.Message
+	for i := range llm.reqs[1].Messages {
+		if llm.reqs[1].Messages[i].Role == "tool" {
+			tool = &llm.reqs[1].Messages[i]
+		}
+	}
+	if tool == nil || len(tool.Images) != 1 || !strings.HasPrefix(tool.Images[0].URL, "data:image/jpeg;base64,") {
+		t.Fatalf("tool image: %+v", tool)
+	}
+	if strings.Contains(tool.Content, "base64,") {
+		t.Fatal("image bytes were stored in the tool text")
+	}
+}
+
+func TestPDFIsAttachedOnlyOnTheCurrentTurn(t *testing.T) {
+	root := t.TempDir()
+	inbox := filepath.Join(root, "inbox")
+	if err := os.MkdirAll(inbox, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inbox, "a.pdf"), []byte("%PDF-1.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []Msg{{
+		Role:       "tool",
+		Content:    "PDF inbox/a.pdf is attached.",
+		AttachRel:  "inbox/a.pdf",
+		AttachMIME: "application/pdf",
+	}, {Role: "user", Content: "later"}}
+	old := msgsToOpenRouter(msgs, root, 0, len(msgs))
+	if len(old[0].Files) != 0 {
+		t.Fatal("old PDF was attached again")
+	}
+	fresh := msgsToOpenRouter(msgs, root, 0, 0)
+	if len(fresh[0].Files) != 1 || !strings.HasPrefix(fresh[0].Files[0].DataURL, "data:application/pdf;base64,") {
+		t.Fatalf("current PDF missing: %+v", fresh[0].Files)
 	}
 }

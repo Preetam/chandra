@@ -44,9 +44,12 @@ type Msg struct {
 	Time       string                `json:"time,omitempty"`
 	// ImageRel is an inbox path for a JPEG, PNG, or GIF. Bytes are attached only while the message is recent.
 	ImageRel string `json:"image_rel,omitempty"`
-	// AttachRel is the inbox path of a file on this message. AttachMIME is set for an image the model can view.
+	// AttachRel is the inbox path of a file on this message.
+	// AttachMIME, AttachName, and AttachSize describe it. Image bytes are sent only while the message is recent.
 	AttachRel  string `json:"attach_rel,omitempty"`
 	AttachMIME string `json:"attach_mime,omitempty"`
+	AttachName string `json:"attach_name,omitempty"`
+	AttachSize int64  `json:"attach_size,omitempty"`
 }
 
 func (s *State) getOrInitThread(chatID string) ChatThread {

@@ -438,7 +438,7 @@ A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> elem
 
 Standing instructions:
 ALWAYS.md is loaded below on every turn.
-read_always returns the file. edit_always replaces exact passages. Each change is old_text and new_text, and old_text must appear once. An empty new_text removes it. To add text, keep the surrounding line in new_text. A small change does not need the rest of the file.
+read_always returns the file. edit_always changes it with old_text and new_text. old_text must appear once. An empty new_text removes that passage. An empty old_text appends new_text, including when the file is empty. A small change does not need the rest of the file.
 
 Files:
 - Files the user sends are saved under inbox/. The <attachment> element has the path, name, mime, and size.

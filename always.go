@@ -82,8 +82,8 @@ func registerAlwaysTools(r *Registry, path string) error {
 	}
 	return r.Register(Tool{
 		Name: "edit_always",
-		Description: "Change ALWAYS.md by replacing exact passages. Each old_text must appear once. " +
-			"An empty new_text removes it. To add text, include the surrounding line in new_text. " +
+		Description: "Change ALWAYS.md. Each old_text must appear once. An empty new_text removes that passage. " +
+			"An empty old_text appends new_text, which is also how to fill an empty file. " +
 			"A small change does not need the rest of the file. The edit is loaded on the next message.",
 		Parameters: map[string]any{
 			"type": "object",
@@ -94,8 +94,8 @@ func registerAlwaysTools(r *Registry, path string) error {
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"old_text": map[string]any{"type": "string", "description": "Exact text that appears once in ALWAYS.md."},
-							"new_text": map[string]any{"type": "string", "description": "Replacement. Empty removes old_text. Include the surrounding line to add text."},
+							"old_text": map[string]any{"type": "string", "description": "Exact text that appears once. Empty appends new_text to the end."},
+							"new_text": map[string]any{"type": "string", "description": "Replacement. Empty removes old_text. With an empty old_text, this is appended."},
 						},
 						"required": []string{"old_text", "new_text"},
 					},
@@ -163,9 +163,14 @@ func parseAlwaysEdits(args map[string]any) ([]alwaysEdit, error) {
 // A miss, a repeated match, or an overlap returns an error and the caller must not write.
 func applyAlwaysEdits(current string, edits []alwaysEdit) (string, error) {
 	spans := make([]alwaysSpan, 0, len(edits))
+	var appended []string
 	for i, edit := range edits {
 		if edit.old == "" {
-			return "", fmt.Errorf("change %d has empty old_text", i+1)
+			if edit.new == "" {
+				return "", fmt.Errorf("change %d is empty", i+1)
+			}
+			appended = append(appended, edit.new)
+			continue
 		}
 		n := strings.Count(current, edit.old)
 		if n == 0 {
@@ -187,6 +192,9 @@ func applyAlwaysEdits(current string, edits []alwaysEdit) (string, error) {
 	for i := len(spans) - 1; i >= 0; i-- {
 		sp := spans[i]
 		next = next[:sp.start] + sp.text + next[sp.end:]
+	}
+	for _, extra := range appended {
+		next += extra
 	}
 	return next, nil
 }

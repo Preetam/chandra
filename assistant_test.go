@@ -1003,6 +1003,35 @@ func TestEditAlwaysPatchesWithoutRewriting(t *testing.T) {
 	if got := loadAlways(layout.AlwaysMD); got != "alpha\nBETA\ngamma\n" {
 		t.Fatalf("remove got %q", got)
 	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"","new_text":"tail\n"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "alpha\nBETA\ngamma\ntail\n" {
+		t.Fatalf("append got %q", got)
+	}
+}
+
+func TestEditAlwaysFillsAnEmptyFile(t *testing.T) {
+	layout := testLayout(t)
+	if err := os.WriteFile(layout.AlwaysMD, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := &Registry{}
+	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"","new_text":"first\n"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "first\n" {
+		t.Fatalf("got %q", got)
+	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"","new_text":""}]}`); err == nil {
+		t.Fatal("empty change should fail")
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "first\n" {
+		t.Fatalf("empty change wrote %q", got)
+	}
 }
 
 func TestWrapUserMessageEscapes(t *testing.T) {

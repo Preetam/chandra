@@ -384,10 +384,13 @@ func TestBuiltinToolsRegistered(t *testing.T) {
 	for _, d := range reg.Definitions() {
 		names[d.Function.Name] = true
 	}
-	for _, name := range []string{"send_file", "read_file", "read_always", "write_always"} {
+	for _, name := range []string{"send_file", "read_file", "read_always", "edit_always"} {
 		if !names[name] {
 			t.Fatalf("missing %s in %v", name, names)
 		}
+	}
+	if names["write_always"] {
+		t.Fatal("write_always should be edit_always")
 	}
 	if names["update_daily_memory"] {
 		t.Fatalf("daily memory tool still registered: %v", names)
@@ -947,7 +950,7 @@ func TestAlwaysLoadedAndReplaced(t *testing.T) {
 	if !strings.Contains(prompt, "<always>") || !strings.Contains(prompt, "be brief") {
 		t.Fatal(prompt)
 	}
-	if _, err := reg.Call(context.Background(), "write_always", `{"content":"prefer lists"}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"be brief","new_text":"prefer lists"}]}`); err != nil {
 		t.Fatal(err)
 	}
 	if got := loadAlways(layout.AlwaysMD); got != "prefer lists" {
@@ -958,6 +961,47 @@ func TestAlwaysLoadedAndReplaced(t *testing.T) {
 	}
 	if got := loadAlways(layout.AlwaysMD); got != "prefer lists" {
 		t.Fatalf("ensure overwrote the file: %q", got)
+	}
+}
+
+func TestEditAlwaysPatchesWithoutRewriting(t *testing.T) {
+	layout := testLayout(t)
+	original := "alpha\nbeta\ngamma\n"
+	if err := os.WriteFile(layout.AlwaysMD, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := &Registry{}
+	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
+		t.Fatal(err)
+	}
+	_, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"beta","new_text":"BETA"},{"old_text":"gamma\n","new_text":"gamma\nmore\n"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "alpha\nBETA\ngamma\nmore\n" {
+		t.Fatalf("got %q", got)
+	}
+	before := loadAlways(layout.AlwaysMD)
+	_, err = reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"missing","new_text":"x"}]}`)
+	if err == nil {
+		t.Fatal("missing text should fail")
+	}
+	_, err = reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":""}]}`)
+	if err == nil {
+		t.Fatal("repeated text should fail")
+	}
+	_, err = reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"alpha\nBETA","new_text":"x"},{"old_text":"BETA\ngamma","new_text":"y"}]}`)
+	if err == nil {
+		t.Fatal("overlapping text should fail")
+	}
+	if got := loadAlways(layout.AlwaysMD); got != before {
+		t.Fatalf("failed edits changed the file: %q", got)
+	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"more\n","new_text":""}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "alpha\nBETA\ngamma\n" {
+		t.Fatalf("remove got %q", got)
 	}
 }
 

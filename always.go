@@ -21,22 +21,65 @@ const defaultAlwaysMarkdown = `# Standing instructions
 Chandra loads this file on every turn. Change a passage with edit_always.
 `
 
-// alwaysMu keeps a read-modify-write of ALWAYS.md in one piece.
-// Two chats can edit during the same moment.
-var alwaysMu sync.Mutex
+// AlwaysFile coordinates reading and editing ALWAYS.md safely across concurrent chats.
+type AlwaysFile struct {
+	mu   sync.Mutex
+	path string
+}
 
-func ensureAlwaysMarkdown(path string) error {
-	if path == "" {
+func NewAlwaysFile(path string) *AlwaysFile {
+	return &AlwaysFile{path: path}
+}
+
+func (a *AlwaysFile) Ensure() error {
+	if a == nil || a.path == "" {
 		return nil
 	}
-	_, err := os.Stat(path)
+	_, err := os.Stat(a.path)
 	if err == nil {
 		return nil
 	}
 	if !os.IsNotExist(err) {
 		return err
 	}
-	return atomicWriteFile(path, []byte(defaultAlwaysMarkdown), 0600)
+	return atomicWriteFile(a.path, []byte(defaultAlwaysMarkdown), 0600)
+}
+
+func (a *AlwaysFile) Load() string {
+	if a == nil || a.path == "" {
+		return ""
+	}
+	return loadAlways(a.path)
+}
+
+func (a *AlwaysFile) Edit(edits []alwaysEdit) (string, error) {
+	if a == nil || a.path == "" {
+		return "", fmt.Errorf("no file configured")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b, err := os.ReadFile(a.path)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	next, err := applyAlwaysEdits(string(b), edits)
+	if err != nil {
+		return "", err
+	}
+	if len(next) > alwaysWriteMaxBytes {
+		return "", fmt.Errorf("ALWAYS.md would be too large")
+	}
+	if next == string(b) {
+		return "ALWAYS.md already had that text.", nil
+	}
+	if err := atomicWriteFile(a.path, []byte(next), 0600); err != nil {
+		return "", err
+	}
+	return "ALWAYS.md updated. It will be loaded on the next message.", nil
+}
+
+func ensureAlwaysMarkdown(path string) error {
+	return NewAlwaysFile(path).Ensure()
 }
 
 func loadAlways(path string) string {
@@ -65,7 +108,6 @@ type editPick int
 const (
 	editOnce editPick = iota
 	editAll
-	editIndex
 	editTimes
 )
 
@@ -76,6 +118,7 @@ type alwaysSpan struct {
 }
 
 func registerAlwaysTools(r *Registry, path string) error {
+	file := NewAlwaysFile(path)
 	if err := r.Register(Tool{
 		Name:        "read_always",
 		Description: "Read ALWAYS.md, the standing instructions loaded on every turn.",
@@ -84,7 +127,7 @@ func registerAlwaysTools(r *Registry, path string) error {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			s := loadAlways(path)
+			s := file.Load()
 			if s == "" {
 				return "(empty)", nil
 			}
@@ -95,8 +138,8 @@ func registerAlwaysTools(r *Registry, path string) error {
 	}
 	return r.Register(Tool{
 		Name: "edit_always",
-		Description: "Change ALWAYS.md. old_text must appear once unless index or times is set. " +
-			"index chooses one match, starting at 0. times chooses how many matches from the start. -1 for either replaces every match. " +
+		Description: "Change ALWAYS.md. old_text must appear once unless times is set. " +
+			"times is how many matches to replace from the start. -1 replaces every match. " +
 			"An empty new_text removes the passage. An empty old_text appends new_text, including on an empty file. " +
 			"The edit is loaded on the next message.",
 		Parameters: map[string]any{
@@ -110,7 +153,6 @@ func registerAlwaysTools(r *Registry, path string) error {
 						"properties": map[string]any{
 							"old_text": map[string]any{"type": "string", "description": "Exact text. Empty appends new_text to the end."},
 							"new_text": map[string]any{"type": "string", "description": "Replacement. Empty removes the matched text."},
-							"index":    map[string]any{"type": "integer", "description": "Which match to replace, starting at 0. -1 replaces every match."},
 							"times":    map[string]any{"type": "integer", "description": "How many matches to replace from the start. -1 replaces every match."},
 						},
 						"required": []string{"old_text", "new_text"},
@@ -127,26 +169,7 @@ func registerAlwaysTools(r *Registry, path string) error {
 			if err != nil {
 				return "", err
 			}
-			alwaysMu.Lock()
-			defer alwaysMu.Unlock()
-			b, err := os.ReadFile(path)
-			if err != nil && !os.IsNotExist(err) {
-				return "", err
-			}
-			next, err := applyAlwaysEdits(string(b), edits)
-			if err != nil {
-				return "", err
-			}
-			if len(next) > alwaysWriteMaxBytes {
-				return "", fmt.Errorf("ALWAYS.md would be too large")
-			}
-			if next == string(b) {
-				return "ALWAYS.md already had that text.", nil
-			}
-			if err := atomicWriteFile(path, []byte(next), 0600); err != nil {
-				return "", err
-			}
-			return "ALWAYS.md updated. It will be loaded on the next message.", nil
+			return file.Edit(edits)
 		},
 	})
 }
@@ -171,27 +194,13 @@ func parseAlwaysEdits(args map[string]any) ([]alwaysEdit, error) {
 			return nil, fmt.Errorf("change %d needs old_text and new_text", i+1)
 		}
 		edit := alwaysEdit{old: old, new: newText}
-		index, hasIndex, err := editInt(m, "index")
-		if err != nil {
-			return nil, fmt.Errorf("change %d: %w", i+1, err)
-		}
 		times, hasTimes, err := editInt(m, "times")
 		if err != nil {
 			return nil, fmt.Errorf("change %d: %w", i+1, err)
 		}
-		if hasIndex && hasTimes {
-			return nil, fmt.Errorf("change %d has both index and times", i+1)
-		}
-		switch {
-		case hasIndex && index == -1, hasTimes && times == -1:
+		if hasTimes && times == -1 {
 			edit.mode = editAll
-		case hasIndex:
-			if index < 0 {
-				return nil, fmt.Errorf("change %d index must be at least 0, or -1 for all", i+1)
-			}
-			edit.mode = editIndex
-			edit.count = index
-		case hasTimes:
+		} else if hasTimes {
 			if times < 1 {
 				return nil, fmt.Errorf("change %d times must be at least 1, or -1 for all", i+1)
 			}
@@ -211,7 +220,7 @@ func applyAlwaysEdits(current string, edits []alwaysEdit) (string, error) {
 	for i, edit := range edits {
 		if edit.old == "" {
 			if edit.mode != editOnce {
-				return "", fmt.Errorf("change %d cannot use index or times when appending", i+1)
+				return "", fmt.Errorf("change %d cannot use times when appending", i+1)
 			}
 			if edit.new == "" {
 				return "", fmt.Errorf("change %d is empty", i+1)
@@ -267,11 +276,6 @@ func chooseMatches(hits []int, edit alwaysEdit, n int) ([]int, error) {
 	switch edit.mode {
 	case editAll:
 		return hits, nil
-	case editIndex:
-		if edit.count >= len(hits) {
-			return nil, fmt.Errorf("change %d index %d is out of range; %d matches", n, edit.count, len(hits))
-		}
-		return []int{hits[edit.count]}, nil
 	case editTimes:
 		if edit.count > len(hits) {
 			return nil, fmt.Errorf("change %d asked for %d replacements but found %d", n, edit.count, len(hits))
@@ -279,7 +283,7 @@ func chooseMatches(hits []int, edit alwaysEdit, n int) ([]int, error) {
 		return hits[:edit.count], nil
 	default:
 		if len(hits) != 1 {
-			return nil, fmt.Errorf("change %d matched %d times; set index or times, or -1 for all: %s", n, len(hits), quoteForError(edit.old))
+			return nil, fmt.Errorf("change %d matched %d times; set times, or -1 for all: %s", n, len(hits), quoteForError(edit.old))
 		}
 		return hits, nil
 	}

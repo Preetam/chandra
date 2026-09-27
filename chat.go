@@ -438,7 +438,7 @@ A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> elem
 
 Standing instructions:
 ALWAYS.md is loaded below on every turn.
-read_always returns the file. edit_always changes it with old_text and new_text. old_text must appear once unless you set index or times. index chooses one match, starting at 0. times chooses how many matches from the start. -1 for either replaces every match. An empty new_text removes that passage. An empty old_text appends new_text, including when the file is empty.
+read_always returns the file. edit_always changes it with old_text and new_text. old_text must appear once unless you set times. times is how many matches to replace from the start. -1 replaces every match. An empty new_text removes that passage. An empty old_text appends new_text, including when the file is empty.
 
 Files:
 - Files the user sends are saved under inbox/. The <attachment> element has the path, name, mime, and size.
@@ -469,8 +469,16 @@ To ping someone in this chat, write [[Name|sender_id]] using the sender_id on th
 	return sys
 }
 
-func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry, always, imageRoot string) ([]Msg, string, *PendingTool, error) {
-	tools := append(reg.Definitions(), serverTools()...)
+// TurnEngine runs the model completion and tool execution loop for one turn.
+type TurnEngine struct {
+	Client    completer
+	Model     string
+	Registry  *Registry
+	ImageRoot string
+}
+
+func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env InboundEnvelope, always string) ([]Msg, string, *PendingTool, error) {
+	tools := append(e.Registry.Definitions(), serverTools()...)
 	nowTZ := time.Now().In(loadTimezone())
 	sysContent := buildSystemPrompt(nowTZ, thread, always)
 
@@ -497,10 +505,10 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 			keepFrom = 0
 		}
 		msgs := append([]openrouter.Message{{Role: "system", Content: sysContent}},
-			msgsToOpenRouter(history, imageRoot, keepFrom, len(thread.Msgs))...)
+			msgsToOpenRouter(history, e.ImageRoot, keepFrom, len(thread.Msgs))...)
 
-		resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
-			Model:        model,
+		resp, err := e.Client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
+			Model:        e.Model,
 			Messages:     msgs,
 			Tools:        tools,
 			ToolChoice:   "auto",
@@ -518,7 +526,7 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 			slog.Info("llm message",
 				"role", "assistant",
 				"round", round,
-				"model", model,
+				"model", e.Model,
 				"content_len", len(reply),
 				"reasoning_len", len(choice.Message.Reasoning),
 				"finish_reason", choice.FinishReason,
@@ -535,7 +543,7 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 		slog.Info("llm message",
 			"role", "assistant",
 			"round", round,
-			"model", model,
+			"model", e.Model,
 			"tool_call_count", len(calls),
 		)
 		turnMsgs = append(turnMsgs, Msg{
@@ -557,7 +565,7 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 				stopped = true
 			} else {
 				sink := &viewSink{}
-				out, callErr = runToolCall(withViewSink(ctx, sink), reg, tc, &pending)
+				out, callErr = runToolCall(withViewSink(ctx, sink), e.Registry, tc, &pending)
 				if callErr != nil && ctx.Err() != nil {
 					out = "Error: stopped"
 					stopped = true
@@ -595,6 +603,16 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 		}
 	}
 	return turnMsgs, "", pending, fmt.Errorf("tool loop exceeded %d rounds", maxToolRoundLoops)
+}
+
+func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry, always, imageRoot string) ([]Msg, string, *PendingTool, error) {
+	engine := &TurnEngine{
+		Client:    client,
+		Model:     model,
+		Registry:  reg,
+		ImageRoot: imageRoot,
+	}
+	return engine.RunTurn(ctx, thread, env, always)
 }
 
 // runToolCall executes one call, or records a confirmation instead of running it.

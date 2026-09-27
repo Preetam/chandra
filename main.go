@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -66,7 +65,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	state, err := loadState(layout.State)
+	state, err := layout.LoadState()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load state: %v\n", err)
 		os.Exit(1)
@@ -75,20 +74,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	a := &app{
-		bot:      bot,
-		llm:      llm,
-		model:    model,
-		layout:   layout,
-		registry: registry,
-		allowed:  allowed,
-		groupID:  groupID,
-		state:    state,
-		root:     ctx,
-		runs:     map[string]*chatRun{},
-		queues:   map[string][]Update{},
-		gen:      map[string]int{},
-	}
+	a := newApp(bot, llm, model, layout, registry, allowed, groupID, state, ctx)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -101,11 +87,7 @@ func main() {
 
 loop:
 	for {
-		dataMu.Lock()
-		offset := state.Offset
-		dataMu.Unlock()
-
-		updates, err := bot.GetUpdates(ctx, offset)
+		updates, err := bot.GetUpdates(ctx, a.offset())
 		if ctx.Err() != nil {
 			break
 		}
@@ -124,31 +106,4 @@ loop:
 	}
 	a.waitShutdown()
 	fmt.Println("Stopped.")
-}
-
-func loadState(path string) (*State, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return &State{Offset: 0, Threads: map[string]ChatThread{}}, nil
-		}
-		return nil, err
-	}
-
-	var s State
-	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, err
-	}
-	if s.Threads == nil {
-		s.Threads = map[string]ChatThread{}
-	}
-	return &s, nil
-}
-
-func saveState(path string, s *State) error {
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicWriteFile(path, data, 0600)
 }

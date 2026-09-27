@@ -171,23 +171,11 @@ func newTestApp(t *testing.T, layout DataLayout, allowed int64, reg *Registry, l
 	bot := &fakeBot{}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	state, err := loadState(layout.State)
+	state, err := layout.LoadState()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &app{
-		bot:      bot,
-		llm:      llm,
-		model:    "test-model",
-		layout:   layout,
-		registry: reg,
-		allowed:  map[int64]struct{}{allowed: {}},
-		state:    state,
-		root:     ctx,
-		runs:     map[string]*chatRun{},
-		queues:   map[string][]Update{},
-		gen:      map[string]int{},
-	}, bot
+	return newApp(bot, llm, "test-model", layout, reg, map[int64]struct{}{allowed: {}}, 0, state, ctx), bot
 }
 
 func userUpdate(id, user int64, text string) Update {
@@ -706,10 +694,7 @@ func TestResetClearsConversation(t *testing.T) {
 	waitText(t, bot, "Conversation cleared.")
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		dataMu.Lock()
-		n := len(app.runs)
-		dataMu.Unlock()
-		if n == 0 {
+		if app.busyCount() == 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -1034,7 +1019,7 @@ func TestEditAlwaysFillsAnEmptyFile(t *testing.T) {
 	}
 }
 
-func TestEditAlwaysIndexAndTimes(t *testing.T) {
+func TestEditAlwaysTimes(t *testing.T) {
 	layout := testLayout(t)
 	if err := os.WriteFile(layout.AlwaysMD, []byte("a a a"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1043,23 +1028,17 @@ func TestEditAlwaysIndexAndTimes(t *testing.T) {
 	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"b","index":1}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"b","times":1}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "a b a" {
-		t.Fatalf("index got %q", got)
-	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"c","times":1}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadAlways(layout.AlwaysMD); got != "c b a" {
+	if got := loadAlways(layout.AlwaysMD); got != "b a a" {
 		t.Fatalf("times got %q", got)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"d","index":-1}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"c","times":2}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "c b d" {
-		t.Fatalf("all got %q", got)
+	if got := loadAlways(layout.AlwaysMD); got != "b c c" {
+		t.Fatalf("times 2 got %q", got)
 	}
 	if err := os.WriteFile(layout.AlwaysMD, []byte("a a a"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1073,11 +1052,11 @@ func TestEditAlwaysIndexAndTimes(t *testing.T) {
 	if err := os.WriteFile(layout.AlwaysMD, []byte("a a"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"q","index":4}]}`); err == nil {
-		t.Fatal("out of range should fail")
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"q","times":4}]}`); err == nil {
+		t.Fatal("too many replacements should fail")
 	}
 	if got := loadAlways(layout.AlwaysMD); got != "a a" {
-		t.Fatalf("out of range wrote %q", got)
+		t.Fatalf("too many wrote %q", got)
 	}
 }
 

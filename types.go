@@ -6,7 +6,8 @@ import (
 	"github.com/Preetam/chandra/openrouter"
 )
 
-// State persists Telegram offset, chat threads, and heartbeat checkpoints.
+// State persists the Telegram offset and one transcript per chat.
+// The heartbeat fields are kept so an existing state.json still round-trips.
 type State struct {
 	Offset            int64                 `json:"offset"`
 	Threads           map[string]ChatThread `json:"threads"`
@@ -15,8 +16,16 @@ type State struct {
 }
 
 type ChatThread struct {
-	Summary string `json:"summary,omitempty"`
-	Msgs    []Msg  `json:"msgs"`
+	Summary string       `json:"summary,omitempty"`
+	Msgs    []Msg        `json:"msgs"`
+	Pending *PendingTool `json:"pending,omitempty"`
+}
+
+// PendingTool is a tool call saved until the user replies /confirm.
+// The handler does not run while this is set.
+type PendingTool struct {
+	Name string `json:"name"`
+	Args string `json:"args"`
 }
 
 // Msg mirrors OpenRouter chat messages: user/assistant text, assistant tool_calls,

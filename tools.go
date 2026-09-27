@@ -1,108 +1,100 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
 
 	"github.com/Preetam/chandra/openrouter"
 )
 
-func allTools() []openrouter.Tool {
-	return []openrouter.Tool{
-		funcTool("update_daily_memory",
-			"Append a note to today's daily memory log. Use for facts, preferences, decisions, plans.",
-			requiredProps(prop("content", "string", "Brief factual entry to append")),
-		),
-		funcTool("write_daily_memory",
-			"Replace the entire daily memory file for one date (YYYY-MM-DD).",
-			requiredProps(
-				prop("date", "string", "Calendar date YYYY-MM-DD"),
-				prop("content", "string", "Full new markdown body for that day"),
-			),
-		),
-		funcTool("read_memories",
-			"Read daily memory files for a date or inclusive range (YYYY-MM-DD).",
-			optionalProps(
-				prop("date", "string", "Single date YYYY-MM-DD"),
-				prop("start_date", "string", "Start of range YYYY-MM-DD"),
-				prop("end_date", "string", "End of range YYYY-MM-DD"),
-			),
-		),
-		funcTool("search_memories",
-			"Search daily and weekly memory markdown with a RE2 regexp; returns matching lines with file:line.",
-			requiredProps(prop("pattern", "string", "RE2 regexp")),
-		),
-		funcTool("read_always",
-			"Read ALWAYS.md (standing instructions loaded every turn).",
-			optionalProps(),
-		),
-		funcTool("append_always",
-			"Append a durable preference or rule to ALWAYS.md.",
-			requiredProps(prop("content", "string", "Markdown to append")),
-		),
-		funcTool("write_always",
-			"Replace the entire ALWAYS.md file. Call read_always first, then write the complete new file.",
-			requiredProps(prop("content", "string", "Full new ALWAYS.md body")),
-		),
-	}
+// toolExecTimeout bounds one handler. Tests shorten it.
+var toolExecTimeout = 20 * time.Second
+
+// ToolHandler runs one tool. args is the decoded JSON object from the model.
+// Credentials stay inside the handler; they are not part of the schema.
+type ToolHandler func(ctx context.Context, args map[string]any) (string, error)
+
+// Tool is one capability the model can call.
+// Confirm requires a later /confirm before Handler runs. Use that for
+// purchases, messages to other people, and anything else that should not
+// happen on the model's say-so.
+type Tool struct {
+	Name        string
+	Description string
+	Parameters  map[string]any
+	Handler     ToolHandler
+	Confirm     bool
 }
 
-func dispatchTool(name string, args map[string]any, layout DataLayout) string {
-	switch name {
-	case "update_daily_memory":
-		c, _ := args["content"].(string)
-		if c == "" {
-			return "content is required"
-		}
-		return updateDailyMemory(layout, c)
+// Registry is the process-wide tool list. Telegram delivery and the model
+// loop only see Definitions and Call.
+type Registry struct {
+	tools []Tool
+}
 
-	case "write_daily_memory":
-		d, _ := args["date"].(string)
-		c, _ := args["content"].(string)
-		if d == "" {
-			return "date is required (YYYY-MM-DD)"
-		}
-		return writeDailyMemoryFull(layout, d, c)
-
-	case "read_memories":
-		date, _ := args["date"].(string)
-		start, _ := args["start_date"].(string)
-		end, _ := args["end_date"].(string)
-		return readMemories(layout, date, start, end)
-
-	case "search_memories":
-		pat, _ := args["pattern"].(string)
-		return searchMemories(layout, pat)
-
-	case "read_always":
-		s, err := readAlwaysMarkdown(layout.AlwaysMD)
-		if err != nil {
-			return "Error: " + err.Error()
-		}
-		return s
-
-	case "append_always":
-		c, _ := args["content"].(string)
-		if c == "" {
-			return "content is required"
-		}
-		if err := appendAlwaysMarkdown(layout.AlwaysMD, c); err != nil {
-			return "Failed: " + err.Error()
-		}
-		return "Saved to ALWAYS.md."
-
-	case "write_always":
-		c, ok := args["content"].(string)
-		if !ok {
-			return "content is required"
-		}
-		if err := writeAlwaysMarkdown(layout.AlwaysMD, c); err != nil {
-			return "Failed: " + err.Error()
-		}
-		return "ALWAYS.md updated."
-
-	default:
-		return "Unknown tool"
+func (r *Registry) Register(t Tool) error {
+	if t.Name == "" || t.Handler == nil {
+		return fmt.Errorf("tool %q needs a name and a handler", t.Name)
 	}
+	if _, ok := r.lookup(t.Name); ok {
+		return fmt.Errorf("duplicate tool %q", t.Name)
+	}
+	r.tools = append(r.tools, t)
+	return nil
+}
+
+func (r *Registry) lookup(name string) (Tool, bool) {
+	for _, t := range r.tools {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return Tool{}, false
+}
+
+func (r *Registry) Definitions() []openrouter.Tool {
+	out := make([]openrouter.Tool, 0, len(r.tools))
+	for _, t := range r.tools {
+		out = append(out, openrouter.Tool{
+			Type: "function",
+			Function: openrouter.ToolFunction{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.Parameters,
+			},
+		})
+	}
+	return out
+}
+
+// Call runs a registered tool once. It does not retry. Confirmation is
+// enforced by the model loop, which skips Call until /confirm.
+func (r *Registry) Call(ctx context.Context, name, rawArgs string) (string, error) {
+	t, ok := r.lookup(name)
+	if !ok {
+		return "", fmt.Errorf("unknown tool %q", name)
+	}
+	args, err := parseToolArgs(rawArgs)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, toolExecTimeout)
+	defer cancel()
+	return t.Handler(ctx, args)
+}
+
+// registerBuiltinTools adds the tools that ship with the bot.
+// A later capability, including Mazaa, is another Register call.
+func registerBuiltinTools(r *Registry, layout DataLayout) error {
+	return registerSendFile(r, layout)
+}
+
+func stringArg(args map[string]any, key string) string {
+	s, _ := args[key].(string)
+	return s
 }
 
 type propDef struct {
@@ -110,17 +102,6 @@ type propDef struct {
 }
 
 func prop(name, typ, desc string) propDef { return propDef{name, typ, desc} }
-
-func funcTool(name, desc string, params map[string]any) openrouter.Tool {
-	return openrouter.Tool{
-		Type: "function",
-		Function: openrouter.ToolFunction{
-			Name:        name,
-			Description: desc,
-			Parameters:  params,
-		},
-	}
-}
 
 func requiredProps(ps ...propDef) map[string]any {
 	props := map[string]any{}
@@ -140,8 +121,17 @@ func optionalProps(ps ...propDef) map[string]any {
 	return map[string]any{"type": "object", "properties": props}
 }
 
-func parseToolArgs(raw string) map[string]any {
+func parseToolArgs(raw string) (map[string]any, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return map[string]any{}, nil
+	}
 	var m map[string]any
-	_ = json.Unmarshal([]byte(raw), &m)
-	return m
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	return m, nil
 }

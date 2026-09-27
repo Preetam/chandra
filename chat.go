@@ -438,7 +438,7 @@ A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> elem
 
 Standing instructions:
 ALWAYS.md is loaded below on every turn.
-read_always returns the file. write_always replaces the entire file; pass the full text you want kept.
+read_always returns the file. edit_always replaces exact passages. Each change is old_text and new_text, and old_text must appear once. An empty new_text removes it. To add text, keep the surrounding line in new_text. A small change does not need the rest of the file.
 
 Files:
 - Files the user sends are saved under inbox/. The <attachment> element has the path, name, mime, and size.
@@ -461,6 +461,7 @@ These replies are read on a phone. Use short paragraphs.
 Think the question through, then send only the short reply.
 *Bold* and _italic_ render. Use them for a few words, not whole sentences. Do not use headings, tables, or nested outlines.
 A list is a few short lines. An older note that says not to use bold was about raw Markdown, which does not render here.
+edit_always is how to change the file above. An older note that says write_always is out of date.
 To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message. Do that when you are addressing them. Their name alone does not notify them.`
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary

@@ -4,17 +4,26 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 const (
 	alwaysContextMaxBytes = 32000
 	alwaysWriteMaxBytes   = 64000
+	maxAlwaysEdits        = 20
 )
 
 const defaultAlwaysMarkdown = `# Standing instructions
 
-Chandra loads this file on every turn. Replace it with write_always.
+Chandra loads this file on every turn. Change a passage with edit_always.
 `
+
+// alwaysMu keeps a read-modify-write of ALWAYS.md in one piece.
+// Two chats can edit during the same moment.
+var alwaysMu sync.Mutex
 
 func ensureAlwaysMarkdown(path string) error {
 	if path == "" {
@@ -42,6 +51,17 @@ func loadAlways(path string) string {
 	return s
 }
 
+type alwaysEdit struct {
+	old string
+	new string
+}
+
+type alwaysSpan struct {
+	start int
+	end   int
+	text  string
+}
+
 func registerAlwaysTools(r *Registry, path string) error {
 	if err := r.Register(Tool{
 		Name:        "read_always",
@@ -61,24 +81,121 @@ func registerAlwaysTools(r *Registry, path string) error {
 		return err
 	}
 	return r.Register(Tool{
-		Name:        "write_always",
-		Description: "Replace ALWAYS.md with the full new text. The file is loaded on every later turn, so include everything that should remain.",
-		Parameters:  requiredProps(prop("content", "string", "Full new ALWAYS.md body")),
+		Name: "edit_always",
+		Description: "Change ALWAYS.md by replacing exact passages. Each old_text must appear once. " +
+			"An empty new_text removes it. To add text, include the surrounding line in new_text. " +
+			"A small change does not need the rest of the file. The edit is loaded on the next message.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"changes": map[string]any{
+					"type":        "array",
+					"description": "Replacements to apply together. Each old_text is matched against the current file.",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"old_text": map[string]any{"type": "string", "description": "Exact text that appears once in ALWAYS.md."},
+							"new_text": map[string]any{"type": "string", "description": "Replacement. Empty removes old_text. Include the surrounding line to add text."},
+						},
+						"required": []string{"old_text", "new_text"},
+					},
+				},
+			},
+			"required": []string{"changes"},
+		},
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			content, ok := args["content"].(string)
-			if !ok {
-				return "", fmt.Errorf("content is required")
+			edits, err := parseAlwaysEdits(args)
+			if err != nil {
+				return "", err
 			}
-			if len(content) > alwaysWriteMaxBytes {
-				return "", fmt.Errorf("content is too large")
+			alwaysMu.Lock()
+			defer alwaysMu.Unlock()
+			b, err := os.ReadFile(path)
+			if err != nil && !os.IsNotExist(err) {
+				return "", err
 			}
-			if err := atomicWriteFile(path, []byte(content), 0600); err != nil {
+			next, err := applyAlwaysEdits(string(b), edits)
+			if err != nil {
+				return "", err
+			}
+			if len(next) > alwaysWriteMaxBytes {
+				return "", fmt.Errorf("ALWAYS.md would be too large")
+			}
+			if next == string(b) {
+				return "ALWAYS.md already had that text.", nil
+			}
+			if err := atomicWriteFile(path, []byte(next), 0600); err != nil {
 				return "", err
 			}
 			return "ALWAYS.md updated. It will be loaded on the next message.", nil
 		},
 	})
+}
+
+func parseAlwaysEdits(args map[string]any) ([]alwaysEdit, error) {
+	raw, ok := args["changes"].([]any)
+	if !ok || len(raw) == 0 {
+		return nil, fmt.Errorf("changes is required")
+	}
+	if len(raw) > maxAlwaysEdits {
+		return nil, fmt.Errorf("too many changes")
+	}
+	out := make([]alwaysEdit, 0, len(raw))
+	for i, item := range raw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("change %d must be an object", i+1)
+		}
+		old, okOld := m["old_text"].(string)
+		newText, okNew := m["new_text"].(string)
+		if !okOld || !okNew {
+			return nil, fmt.Errorf("change %d needs old_text and new_text", i+1)
+		}
+		out = append(out, alwaysEdit{old: old, new: newText})
+	}
+	return out, nil
+}
+
+// applyAlwaysEdits checks every replacement against the same text, then applies them together.
+// A miss, a repeated match, or an overlap returns an error and the caller must not write.
+func applyAlwaysEdits(current string, edits []alwaysEdit) (string, error) {
+	spans := make([]alwaysSpan, 0, len(edits))
+	for i, edit := range edits {
+		if edit.old == "" {
+			return "", fmt.Errorf("change %d has empty old_text", i+1)
+		}
+		n := strings.Count(current, edit.old)
+		if n == 0 {
+			return "", fmt.Errorf("change %d was not found: %s", i+1, quoteForError(edit.old))
+		}
+		if n != 1 {
+			return "", fmt.Errorf("change %d matched %d times; include more surrounding text: %s", i+1, n, quoteForError(edit.old))
+		}
+		start := strings.Index(current, edit.old)
+		spans = append(spans, alwaysSpan{start: start, end: start + len(edit.old), text: edit.new})
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			return "", fmt.Errorf("changes overlap; edit those passages separately")
+		}
+	}
+	next := current
+	for i := len(spans) - 1; i >= 0; i-- {
+		sp := spans[i]
+		next = next[:sp.start] + sp.text + next[sp.end:]
+	}
+	return next, nil
+}
+
+func quoteForError(s string) string {
+	const max = 80
+	if utf8.RuneCountInString(s) > max {
+		r := []rune(s)
+		s = string(r[:max]) + "…"
+	}
+	return fmt.Sprintf("%q", s)
 }

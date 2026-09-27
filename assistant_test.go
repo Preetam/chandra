@@ -450,6 +450,13 @@ func TestTelegramHTML(t *testing.T) {
 	if strings.Contains(got, "#") || strings.Contains(got, "**") {
 		t.Fatal(got)
 	}
+	mention := telegramHTML("[[Ankita|8812292699]], the cake is pink")
+	if !strings.Contains(mention, `<a href="tg://user?id=8812292699">Ankita</a>`) || strings.Contains(mention, "[[") {
+		t.Fatal(mention)
+	}
+	if telegramPlain("[[Ankita|8812292699]] said *hi*") != "Ankita said *hi*" {
+		t.Fatal(telegramPlain("[[Ankita|8812292699]] said *hi*"))
+	}
 }
 
 func TestSendMessageFallsBackWhenHTMLIsRejected(t *testing.T) {

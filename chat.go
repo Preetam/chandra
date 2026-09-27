@@ -460,7 +460,8 @@ Reply format:
 These replies are read on a phone. Use short paragraphs.
 Think the question through, then send only the short reply.
 *Bold* and _italic_ render. Use them for a few words, not whole sentences. Do not use headings, tables, or nested outlines.
-A list is a few short lines. An older note that says not to use bold was about raw Markdown, which does not render here.`
+A list is a few short lines. An older note that says not to use bold was about raw Markdown, which does not render here.
+To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message. Do that when you are addressing them. Their name alone does not notify them.`
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}

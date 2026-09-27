@@ -1034,6 +1034,53 @@ func TestEditAlwaysFillsAnEmptyFile(t *testing.T) {
 	}
 }
 
+func TestEditAlwaysIndexAndTimes(t *testing.T) {
+	layout := testLayout(t)
+	if err := os.WriteFile(layout.AlwaysMD, []byte("a a a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := &Registry{}
+	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"b","index":1}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "a b a" {
+		t.Fatalf("index got %q", got)
+	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"c","times":1}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "c b a" {
+		t.Fatalf("times got %q", got)
+	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"d","index":-1}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "c b d" {
+		t.Fatalf("all got %q", got)
+	}
+	if err := os.WriteFile(layout.AlwaysMD, []byte("a a a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"z","times":-1}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "z z z" {
+		t.Fatalf("times all got %q", got)
+	}
+	if err := os.WriteFile(layout.AlwaysMD, []byte("a a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"q","index":4}]}`); err == nil {
+		t.Fatal("out of range should fail")
+	}
+	if got := loadAlways(layout.AlwaysMD); got != "a a" {
+		t.Fatalf("out of range wrote %q", got)
+	}
+}
+
 func TestWrapUserMessageEscapes(t *testing.T) {
 	out := wrapUserMessage(Msg{Sender: `a"b`, Content: "1 < 2", SenderID: 7}, "")
 	if !strings.Contains(out, `sender="a&quot;b"`) || !strings.Contains(out, "1 &lt; 2") || !strings.HasSuffix(out, "</message>") {

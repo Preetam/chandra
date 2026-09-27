@@ -18,28 +18,82 @@ import (
 	"time"
 
 	"github.com/Preetam/chandra/openrouter"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
-type scriptLLM struct {
+// mockLLM is the scripted model. Expectations decide what each completion returns.
+type mockLLM struct {
+	mock.Mock
 	mu   sync.Mutex
 	reqs []openrouter.ChatCompletionRequest
-	fn   func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error)
 }
 
-func (s *scriptLLM) ChatCompletion(ctx context.Context, req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+func newMockLLM(t *testing.T) *mockLLM {
+	t.Helper()
+	m := &mockLLM{}
+	m.Test(t)
+	t.Cleanup(func() { m.AssertExpectations(t) })
+	return m
+}
+
+func (m *mockLLM) ChatCompletion(ctx context.Context, req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	s.reqs = append(s.reqs, *req)
-	s.mu.Unlock()
-	return s.fn(req)
+	m.mu.Lock()
+	m.reqs = append(m.reqs, *req)
+	m.mu.Unlock()
+	args := m.Called(ctx, req)
+	var resp *openrouter.ChatCompletionResponse
+	if v := args.Get(0); v != nil {
+		resp = v.(*openrouter.ChatCompletionResponse)
+	}
+	return resp, args.Error(1)
 }
 
-func (s *scriptLLM) count() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.reqs)
+func (m *mockLLM) request(i int) openrouter.ChatCompletionRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reqs[i]
+}
+
+func (m *mockLLM) calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.reqs)
+}
+
+// expectToolThenText scripts one tool call, then a text reply once the tool result is in the history.
+func expectToolThenText(m *mockLLM, id, name, args, final string) {
+	m.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp(final), nil).Once()
+	m.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp(id, name, args), nil).Once()
+}
+
+func requestWithRole(role string) any {
+	return mock.MatchedBy(func(req *openrouter.ChatCompletionRequest) bool {
+		for _, msg := range req.Messages {
+			if msg.Role == role {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func requestContaining(substr string) any {
+	return mock.MatchedBy(func(req *openrouter.ChatCompletionRequest) bool {
+		return strings.Contains(requestText(*req), substr)
+	})
+}
+
+func requestText(req openrouter.ChatCompletionRequest) string {
+	var b strings.Builder
+	for _, msg := range req.Messages {
+		b.WriteString(msg.Content)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func textResp(content string) *openrouter.ChatCompletionResponse {
@@ -67,82 +121,65 @@ func toolResp(id, name, args string) *openrouter.ChatCompletionResponse {
 	}
 }
 
-func toolThenText(id, name, args, final string) func(*openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-	return func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		for _, m := range req.Messages {
-			if m.Role == "tool" {
-				return textResp(final), nil
-			}
-		}
-		return toolResp(id, name, args), nil
-	}
-}
-
-type fakeBot struct {
-	mu      sync.Mutex
-	texts   []string
-	docs    []string
-	photos  []string
-	replies []int
+// mockBot is the Telegram seam. Tests declare the sends they expect.
+type mockBot struct {
+	mock.Mock
 	payload []byte
-	fileID  string
 }
 
-func (f *fakeBot) SendMessage(chatID int64, text string) error {
-	return f.SendReply(chatID, text, 0)
-}
-
-func (f *fakeBot) SendReply(chatID int64, text string, replyTo int) error {
-	f.mu.Lock()
-	f.texts = append(f.texts, text)
-	f.replies = append(f.replies, replyTo)
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeBot) SendChatAction(chatID int64, action string) error { return nil }
-
-func (f *fakeBot) SendPhoto(chatID int64, path string) error {
-	f.mu.Lock()
-	f.photos = append(f.photos, path)
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeBot) SendDocument(chatID int64, path string) error {
-	f.mu.Lock()
-	f.docs = append(f.docs, path)
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeBot) DownloadFile(ctx context.Context, fileID, dest string, maxBytes int64) error {
-	f.mu.Lock()
-	f.fileID = fileID
-	b := f.payload
-	f.mu.Unlock()
-	if len(b) == 0 {
-		b = []byte("file-bytes")
-	}
-	return os.WriteFile(dest, b, 0o600)
-}
-
-func (f *fakeBot) joined() string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return strings.Join(f.texts, "\n")
-}
-
-func waitText(t *testing.T, bot *fakeBot, substr string) {
+func newMockBot(t *testing.T) *mockBot {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(bot.joined(), substr) {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	b := &mockBot{}
+	b.Test(t)
+	b.On("SendChatAction", mock.Anything, "typing").Return(nil).Maybe()
+	t.Cleanup(func() { b.AssertExpectations(t) })
+	return b
+}
+
+func (b *mockBot) SendMessage(chatID int64, text string) error {
+	return b.Called(chatID, text).Error(0)
+}
+
+func (b *mockBot) SendReply(chatID int64, text string, replyTo int) error {
+	return b.Called(chatID, text, replyTo).Error(0)
+}
+
+func (b *mockBot) SendChatAction(chatID int64, action string) error {
+	return b.Called(chatID, action).Error(0)
+}
+
+func (b *mockBot) SendPhoto(chatID int64, path string) error {
+	return b.Called(chatID, path).Error(0)
+}
+
+func (b *mockBot) SendDocument(chatID int64, path string) error {
+	return b.Called(chatID, path).Error(0)
+}
+
+func (b *mockBot) DownloadFile(ctx context.Context, fileID, dest string, maxBytes int64) error {
+	if err := b.Called(ctx, fileID, dest, maxBytes).Error(0); err != nil {
+		return err
 	}
-	t.Fatalf("timed out waiting for %q, got %q", substr, bot.joined())
+	payload := b.payload
+	if len(payload) == 0 {
+		payload = []byte("file-bytes")
+	}
+	return os.WriteFile(dest, payload, 0o600)
+}
+
+func textContaining(substr string) any {
+	return mock.MatchedBy(func(s string) bool {
+		return strings.Contains(s, substr)
+	})
+}
+
+func waitForCall(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "timed out waiting for Telegram")
+	}
 }
 
 func testLayout(t *testing.T) DataLayout {
@@ -160,7 +197,7 @@ func testLayout(t *testing.T) DataLayout {
 	return layout
 }
 
-func newTestApp(t *testing.T, layout DataLayout, allowed int64, reg *Registry, llm completer) (*app, *fakeBot) {
+func newTestApp(t *testing.T, layout DataLayout, allowed int64, reg *Registry, llm completer) (*app, *mockBot) {
 	t.Helper()
 	if reg == nil {
 		reg = &Registry{}
@@ -168,7 +205,7 @@ func newTestApp(t *testing.T, layout DataLayout, allowed int64, reg *Registry, l
 			t.Fatal(err)
 		}
 	}
-	bot := &fakeBot{}
+	bot := newMockBot(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	state, err := layout.LoadState()
@@ -192,175 +229,123 @@ func userUpdate(id, user int64, text string) Update {
 }
 
 func TestToolResultKeepsCallID(t *testing.T) {
-	llm := &scriptLLM{fn: toolThenText("call_abc", "echo", `{"text":"hi"}`, "the tool said hi")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_abc", "echo", `{"text":"hi"}`, "the tool said hi")
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			return "hi", nil
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "say hi"}}}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 1, Sender: "p", Channel: "telegram"}
 	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "the tool said hi" {
-		t.Fatalf("reply %q", reply)
-	}
-	if llm.count() != 2 {
-		t.Fatalf("rounds %d", llm.count())
-	}
+	require.NoError(t, err)
+	require.Equal(t, "the tool said hi", reply)
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
+	req := llm.request(1)
 	var toolMsg *openrouter.Message
-	for i := range llm.reqs[1].Messages {
-		m := &llm.reqs[1].Messages[i]
+	for i := range req.Messages {
+		m := &req.Messages[i]
 		if m.Role == "tool" {
 			toolMsg = m
 		}
 	}
-	if toolMsg == nil || toolMsg.ToolCallID != "call_abc" || toolMsg.Content != "hi" {
-		t.Fatalf("tool message %+v", toolMsg)
-	}
+	require.NotNil(t, toolMsg)
+	require.Equal(t, "call_abc", toolMsg.ToolCallID)
+	require.Equal(t, "hi", toolMsg.Content)
 }
 
 func TestToolErrorIsReturnedToModel(t *testing.T) {
-	llm := &scriptLLM{fn: toolThenText("call_err", "echo", `{}`, "it failed")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_err", "echo", `{}`, "it failed")
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			return "", fmt.Errorf("disk full")
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}
 	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "it failed" {
-		t.Fatalf("reply %q", reply)
-	}
-	found := false
-	for _, m := range llm.reqs[1].Messages {
-		if m.Role == "tool" && m.ToolCallID == "call_err" && strings.Contains(m.Content, "disk full") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("model did not see the tool error")
-	}
+	require.NoError(t, err)
+	require.Equal(t, "it failed", reply)
+	require.Contains(t, requestText(llm.request(1)), "disk full")
 }
 
 func TestInvalidToolArgsAreNotRetried(t *testing.T) {
 	calls := 0
-	llm := &scriptLLM{fn: toolThenText("call_bad", "echo", `not-json`, "bad args")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_bad", "echo", `not-json`, "bad args")
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			calls++
 			return "nope", nil
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calls != 0 {
-		t.Fatalf("handler calls %d", calls)
-	}
-	for _, m := range llm.reqs[1].Messages {
-		if m.Role == "tool" && strings.Contains(m.Content, "invalid arguments") {
-			return
-		}
-	}
-	t.Fatal("expected invalid arguments in the tool result")
+	require.NoError(t, err)
+	require.Zero(t, calls)
+	require.Contains(t, requestText(llm.request(1)), "invalid arguments")
 }
 
 func TestToolLoopBound(t *testing.T) {
 	calls := 0
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		return toolResp("call_loop", "echo", `{}`), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("call_loop", "echo", `{}`), nil).Times(maxToolRoundLoops)
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			calls++
 			return "again", nil
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
-	if err == nil || !strings.Contains(err.Error(), "exceeded") {
-		t.Fatalf("err %v", err)
-	}
-	if calls != maxToolRoundLoops {
-		t.Fatalf("calls %d", calls)
-	}
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeded")
+	require.Equal(t, maxToolRoundLoops, calls)
 }
 
 func TestFollowUpKeepsContext(t *testing.T) {
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		return textResp("noted"), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("noted"), nil).Times(2)
 	reg := &Registry{}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 9, MessageID: 1, Sender: "p", Channel: "telegram"}
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "the color is blue"}}}
 	msgs, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	thread.Msgs = append(thread.Msgs, msgs...)
 	thread.Msgs = append(thread.Msgs, Msg{Role: "user", Content: "what color?"})
 	_, _, _, err = chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var blob strings.Builder
-	for _, m := range llm.reqs[1].Messages {
-		blob.WriteString(m.Content)
-		blob.WriteByte('\n')
-	}
-	if !strings.Contains(blob.String(), "the color is blue") || !strings.Contains(blob.String(), "noted") {
-		t.Fatalf("follow-up lost context: %s", blob.String())
-	}
+	require.NoError(t, err)
+	followUp := requestText(llm.request(1))
+	require.Contains(t, followUp, "the color is blue")
+	require.Contains(t, followUp, "noted")
 }
 
 func TestConfirmDoesNotRunUntilCommand(t *testing.T) {
 	calls := 0
-	llm := &scriptLLM{fn: toolThenText("call_buy", "buy", `{"item":"tea"}`, "Reply /confirm to buy the tea.")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_buy", "buy", `{"item":"tea"}`, "Reply /confirm to buy the tea.")
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "buy", Confirm: true, Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			calls++
 			return "bought tea", nil
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	_, reply, pending, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "buy tea"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calls != 0 {
-		t.Fatalf("handler ran before confirm: %d", calls)
-	}
-	if pending == nil || pending.Name != "buy" || !strings.Contains(pending.Args, "tea") {
-		t.Fatalf("pending %+v", pending)
-	}
-	if !strings.Contains(reply, "/confirm") {
-		t.Fatalf("reply %q", reply)
-	}
+	require.NoError(t, err)
+	require.Zero(t, calls)
+	require.NotNil(t, pending)
+	require.Equal(t, "buy", pending.Name)
+	require.Contains(t, pending.Args, "tea")
+	require.Contains(t, reply, "/confirm")
 }
 
 func TestBuiltinToolsRegistered(t *testing.T) {
@@ -498,21 +483,15 @@ func TestParseUserID(t *testing.T) {
 
 func TestUnauthorizedRejected(t *testing.T) {
 	layout := testLayout(t)
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		t.Fatal("model should not be called")
-		return nil, nil
-	}}
+	llm := newMockLLM(t)
 	app, bot := newTestApp(t, layout, 7, nil, llm)
+	bot.On("SendMessage", mock.Anything, textContaining("This bot is private.")).Return(nil).Times(2)
 	app.acceptUpdate(userUpdate(1, 8, "hello"))
-	waitText(t, bot, "This bot is private.")
 	group := userUpdate(2, 7, "hello from a group")
 	group.Message.Chat.Type = "group"
 	group.Message.Chat.ID = 99
 	app.acceptUpdate(group)
-	waitText(t, bot, "This bot is private.")
-	if llm.count() != 0 {
-		t.Fatalf("llm calls %d", llm.count())
-	}
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 0)
 }
 
 func TestParseAccessList(t *testing.T) {
@@ -541,33 +520,30 @@ func TestParseAccessList(t *testing.T) {
 
 func TestGroupChatIsSharedByAllowedUsers(t *testing.T) {
 	layout := testLayout(t)
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		var blob strings.Builder
-		for _, m := range req.Messages {
-			blob.WriteString(m.Content)
-			blob.WriteByte('\n')
-		}
-		if strings.Contains(blob.String(), "what color") && strings.Contains(blob.String(), "blue") {
-			return textResp("blue"), nil
-		}
-		return textResp("noted"), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, requestContaining("what color")).Return(textResp("blue"), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("noted"), nil).Once()
 	app, bot := newTestApp(t, layout, 7, nil, llm)
 	app.allowed[8] = struct{}{}
 	app.groupID = -100
+	noted := make(chan struct{})
+	blue := make(chan struct{})
+	bot.On("SendReply", mock.Anything, textContaining("noted"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(noted) })
+	bot.On("SendReply", mock.Anything, textContaining("blue"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(blue) })
+	bot.On("SendMessage", mock.Anything, textContaining("This bot is private.")).Return(nil).Times(2)
 
 	first := userUpdate(1, 7, "the color is blue")
 	first.Message.Chat.ID = -100
 	first.Message.Chat.Type = "supergroup"
 	app.acceptUpdate(first)
-	waitText(t, bot, "noted")
+	waitForCall(t, noted)
 
 	second := userUpdate(2, 8, "what color?")
 	second.Message.Chat.ID = -100
 	second.Message.Chat.Type = "supergroup"
 	second.Message.From.Username = "wife"
 	app.acceptUpdate(second)
-	waitText(t, bot, "blue")
+	waitForCall(t, blue)
 
 	other := userUpdate(3, 7, "hello from another group")
 	other.Message.Chat.ID = -200
@@ -578,35 +554,26 @@ func TestGroupChatIsSharedByAllowedUsers(t *testing.T) {
 	stranger.Message.Chat.ID = -100
 	stranger.Message.Chat.Type = "supergroup"
 	app.acceptUpdate(stranger)
-	waitText(t, bot, "This bot is private.")
-	if llm.count() != 2 {
-		t.Fatalf("llm calls %d", llm.count())
-	}
-	var saw strings.Builder
-	for _, m := range llm.reqs[1].Messages {
-		saw.WriteString(m.Content)
-		saw.WriteByte('\n')
-	}
-	if !strings.Contains(saw.String(), `sender="preetam"`) || !strings.Contains(saw.String(), `sender="wife"`) {
-		t.Fatalf("senders missing: %s", saw.String())
-	}
-	if !strings.Contains(saw.String(), `sender_id="7"`) || !strings.Contains(saw.String(), `sender_id="8"`) {
-		t.Fatalf("sender ids missing: %s", saw.String())
-	}
+
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
+	saw := requestText(llm.request(1))
+	require.Contains(t, saw, `sender="preetam"`)
+	require.Contains(t, saw, `sender="wife"`)
+	require.Contains(t, saw, `sender_id="7"`)
+	require.Contains(t, saw, `sender_id="8"`)
 }
 
 func TestDuplicateUpdateRunsOnce(t *testing.T) {
 	layout := testLayout(t)
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		return textResp("once"), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("once"), nil).Once()
 	app, bot := newTestApp(t, layout, 7, nil, llm)
+	sent := make(chan struct{})
+	bot.On("SendReply", mock.Anything, textContaining("once"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(sent) })
 	app.acceptUpdate(userUpdate(5, 7, "hello"))
-	waitText(t, bot, "once")
+	waitForCall(t, sent)
 	app.acceptUpdate(userUpdate(5, 7, "hello"))
-	if llm.count() != 1 {
-		t.Fatalf("llm calls %d", llm.count())
-	}
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
 }
 
 func TestQueueThenFollowUp(t *testing.T) {
@@ -628,23 +595,21 @@ func TestQueueThenFollowUp(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	llm := &scriptLLM{fn: toolThenText("call_block", "block", `{}`, "done")}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp("done"), nil).Times(2)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("call_block", "block", `{}`), nil).Once()
 	app, bot := newTestApp(t, layout, 7, reg, llm)
+	replies := make(chan struct{}, 2)
+	bot.On("SendReply", mock.Anything, textContaining("done"), mock.Anything).Return(nil).Times(2).Run(func(mock.Arguments) {
+		replies <- struct{}{}
+	})
 	app.acceptUpdate(userUpdate(1, 7, "first"))
 	<-entered
 	app.acceptUpdate(userUpdate(2, 7, "second"))
-	if llm.count() != 1 {
-		t.Fatalf("queued message started a second turn early: %d model calls", llm.count())
-	}
+	require.Equal(t, 1, llm.calls(), "queued message started a second turn early")
 	close(release)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Count(bot.joined(), "done") >= 2 {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("queued turn did not finish: %q", bot.joined())
+	waitForCall(t, replies)
+	waitForCall(t, replies)
 }
 
 func TestCancelStopsActiveTurn(t *testing.T) {
@@ -661,15 +626,15 @@ func TestCancelStopsActiveTurn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	llm := &scriptLLM{fn: toolThenText("call_block", "block", `{}`, "should not send")}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("call_block", "block", `{}`), nil).Once()
 	app, bot := newTestApp(t, layout, 7, reg, llm)
+	cancelled := make(chan struct{})
+	bot.On("SendMessage", mock.Anything, textContaining("Cancelled.")).Return(nil).Once().Run(func(mock.Arguments) { close(cancelled) })
 	app.acceptUpdate(userUpdate(1, 7, "start work"))
 	<-entered
 	app.acceptUpdate(userUpdate(2, 7, "/cancel"))
-	waitText(t, bot, "Cancelled.")
-	if strings.Contains(bot.joined(), "should not send") {
-		t.Fatal("cancelled turn still answered")
-	}
+	waitForCall(t, cancelled)
 }
 
 func TestResetClearsConversation(t *testing.T) {
@@ -686,30 +651,21 @@ func TestResetClearsConversation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	llm := &scriptLLM{fn: toolThenText("call_block", "block", `{}`, "leftover")}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("call_block", "block", `{}`), nil).Once()
 	app, bot := newTestApp(t, layout, 7, reg, llm)
+	cleared := make(chan struct{})
+	bot.On("SendMessage", mock.Anything, textContaining("Conversation cleared.")).Return(nil).Once().Run(func(mock.Arguments) { close(cleared) })
 	app.acceptUpdate(userUpdate(1, 7, "remember this secret phrase"))
 	<-entered
 	app.acceptUpdate(userUpdate(2, 7, "/reset"))
-	waitText(t, bot, "Conversation cleared.")
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if app.busyCount() == 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForCall(t, cleared)
+	require.Eventually(t, func() bool { return app.busyCount() == 0 }, 3*time.Second, 5*time.Millisecond)
 	loaded, err := loadState(layout.State)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	thread := loaded.Threads["7"]
-	if len(thread.Msgs) != 0 || thread.Pending != nil {
-		t.Fatalf("thread survived reset: %+v", thread)
-	}
-	if strings.Contains(bot.joined(), "leftover") {
-		t.Fatal("reset turn still answered")
-	}
+	require.Empty(t, thread.Msgs)
+	require.Nil(t, thread.Pending)
 }
 
 func TestConfirmCommandRunsOnce(t *testing.T) {
@@ -728,48 +684,46 @@ func TestConfirmCommandRunsOnce(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	llm := &scriptLLM{fn: toolThenText("call_buy", "buy", `{"item":"tea"}`, "Reply /confirm to buy the tea.")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_buy", "buy", `{"item":"tea"}`, "Reply /confirm to buy the tea.")
 	app, bot := newTestApp(t, layout, 7, reg, llm)
+	asked := make(chan struct{})
+	bought := make(chan struct{})
+	idle := make(chan struct{})
+	bot.On("SendReply", mock.Anything, textContaining("/confirm"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(asked) })
+	bot.On("SendReply", mock.Anything, textContaining("bought tea"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(bought) })
+	bot.On("SendMessage", mock.Anything, textContaining("Nothing is waiting for confirmation.")).Return(nil).Once().Run(func(mock.Arguments) { close(idle) })
 	app.acceptUpdate(userUpdate(1, 7, "buy tea"))
-	waitText(t, bot, "/confirm")
+	waitForCall(t, asked)
 	mu.Lock()
-	if calls != 0 {
-		t.Fatalf("ran early: %d", calls)
-	}
+	require.Zero(t, calls)
 	mu.Unlock()
 	app.acceptUpdate(userUpdate(2, 7, "/confirm"))
-	waitText(t, bot, "bought tea")
+	waitForCall(t, bought)
 	app.acceptUpdate(userUpdate(3, 7, "/confirm"))
-	waitText(t, bot, "Nothing is waiting for confirmation.")
+	waitForCall(t, idle)
 	mu.Lock()
 	defer mu.Unlock()
-	if calls != 1 {
-		t.Fatalf("calls %d", calls)
-	}
+	require.Equal(t, 1, calls)
 }
 
 func TestConversationSurvivesRestart(t *testing.T) {
 	layout := testLayout(t)
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		return textResp("noted"), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("noted"), nil).Once()
 	app, bot := newTestApp(t, layout, 7, nil, llm)
+	noted := make(chan struct{})
+	bot.On("SendReply", mock.Anything, textContaining("noted"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(noted) })
 	app.acceptUpdate(userUpdate(1, 7, "the color is blue"))
-	waitText(t, bot, "noted")
+	waitForCall(t, noted)
 
-	llm2 := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		var blob strings.Builder
-		for _, m := range req.Messages {
-			blob.WriteString(m.Content)
-		}
-		if !strings.Contains(blob.String(), "the color is blue") {
-			return textResp("missing"), nil
-		}
-		return textResp("blue"), nil
-	}}
+	llm2 := newMockLLM(t)
+	llm2.On("ChatCompletion", mock.Anything, requestContaining("the color is blue")).Return(textResp("blue"), nil).Once()
 	app2, bot2 := newTestApp(t, layout, 7, nil, llm2)
+	blue := make(chan struct{})
+	bot2.On("SendReply", mock.Anything, textContaining("blue"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(blue) })
 	app2.acceptUpdate(userUpdate(2, 7, "what color?"))
-	waitText(t, bot2, "blue")
+	waitForCall(t, blue)
 }
 
 func TestSendFileFromTool(t *testing.T) {
@@ -781,21 +735,17 @@ func TestSendFileFromTool(t *testing.T) {
 	if err := os.WriteFile(note, []byte("shipped it"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	llm := &scriptLLM{fn: toolThenText("call_file", "send_file", `{"path":"inbox/1-notes.txt"}`, "Sending today's note.")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_file", "send_file", `{"path":"inbox/1-notes.txt"}`, "Sending today's note.")
 	app, bot := newTestApp(t, layout, 7, nil, llm)
+	sent := make(chan struct{})
+	bot.On("SendChatAction", mock.Anything, "upload_document").Return(nil).Once()
+	bot.On("SendDocument", mock.Anything, mock.MatchedBy(func(path string) bool {
+		return strings.HasSuffix(path, "1-notes.txt")
+	})).Return(nil).Once().Run(func(mock.Arguments) { close(sent) })
+	bot.On("SendReply", mock.Anything, textContaining("Sending today's note."), mock.Anything).Return(nil).Once()
 	app.acceptUpdate(userUpdate(1, 7, "send me today's note"))
-	waitText(t, bot, "Sending today's note.")
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		bot.mu.Lock()
-		n := len(bot.docs)
-		bot.mu.Unlock()
-		if n == 1 {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("document was not sent")
+	waitForCall(t, sent)
 }
 
 func TestOldStateStillLoads(t *testing.T) {
@@ -816,71 +766,48 @@ func TestOldStateStillLoads(t *testing.T) {
 func TestCancelDropsUnconfirmedAction(t *testing.T) {
 	layout := testLayout(t)
 	started := make(chan struct{})
-	llm := &holdLLM{started: started}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Run(func(args mock.Arguments) {
+		close(started)
+		ctx := args.Get(0).(context.Context)
+		<-ctx.Done()
+	}).Return(nil, context.Canceled).Once()
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("call_buy", "buy", `{"item":"tea"}`), nil).Once()
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "buy", Confirm: true, Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
-			t.Fatal("confirmed action ran after cancel")
+			require.FailNow(t, "confirmed action ran after cancel")
 			return "", nil
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	app, bot := newTestApp(t, layout, 7, reg, llm)
+	cancelled := make(chan struct{})
+	bot.On("SendMessage", mock.Anything, textContaining("Cancelled.")).Return(nil).Once().Run(func(mock.Arguments) { close(cancelled) })
 	app.acceptUpdate(userUpdate(1, 7, "buy tea"))
 	<-started
 	app.acceptUpdate(userUpdate(2, 7, "/cancel"))
-	waitText(t, bot, "Cancelled.")
+	waitForCall(t, cancelled)
 	loaded, err := loadState(layout.State)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if loaded.Threads["7"].Pending != nil {
-		t.Fatalf("pending survived cancel: %+v", loaded.Threads["7"].Pending)
-	}
-}
-
-// holdLLM returns a confirmable tool call, then blocks until the turn is cancelled.
-type holdLLM struct {
-	started chan struct{}
-}
-
-func (h *holdLLM) ChatCompletion(ctx context.Context, req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-	for _, m := range req.Messages {
-		if m.Role == "tool" {
-			close(h.started)
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}
-	}
-	return toolResp("call_buy", "buy", `{"item":"tea"}`), nil
+	require.NoError(t, err)
+	require.Nil(t, loaded.Threads["7"].Pending)
 }
 
 func TestInboundPhotoIsPartOfTheConversation(t *testing.T) {
 	layout := testLayout(t)
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		var blob strings.Builder
-		for _, m := range req.Messages {
-			blob.WriteString(m.Content)
-		}
-		if strings.Contains(blob.String(), "inbox/1-photo.jpg") {
-			return textResp("got the photo"), nil
-		}
-		return textResp("missing"), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, requestContaining("inbox/1-photo.jpg")).Return(textResp("got the photo"), nil).Once()
 	app, bot := newTestApp(t, layout, 7, nil, llm)
+	got := make(chan struct{})
+	bot.On("DownloadFile", mock.Anything, "big", mock.Anything, mock.Anything).Return(nil).Once()
+	bot.On("SendReply", mock.Anything, textContaining("got the photo"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(got) })
 	u := userUpdate(1, 7, "")
 	u.Message.Photo = []PhotoSize{{FileID: "small", FileSize: 10}, {FileID: "big", FileSize: 20}}
 	app.acceptUpdate(u)
-	waitText(t, bot, "got the photo")
+	waitForCall(t, got)
 	saved, err := os.ReadFile(filepath.Join(layout.Inbox, "1-photo.jpg"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(saved) != "file-bytes" {
-		t.Fatalf("saved %q", saved)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "file-bytes", string(saved))
 }
 
 func TestDownloadFile(t *testing.T) {
@@ -1098,30 +1025,20 @@ func TestToolTimeoutReportedToModel(t *testing.T) {
 	toolExecTimeout = 20 * time.Millisecond
 	t.Cleanup(func() { toolExecTimeout = old })
 
-	llm := &scriptLLM{fn: toolThenText("call_slow", "slow", `{}`, "the tool timed out")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_slow", "slow", `{}`, "the tool timed out")
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "slow", Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			<-ctx.Done()
 			return "", ctx.Err()
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "the tool timed out" {
-		t.Fatalf("reply %q", reply)
-	}
-	for _, m := range llm.reqs[1].Messages {
-		if m.Role == "tool" && strings.Contains(m.Content, "timed out") {
-			return
-		}
-	}
-	t.Fatal("model did not see the timeout")
+	require.NoError(t, err)
+	require.Equal(t, "the tool timed out", reply)
+	require.Contains(t, requestText(llm.request(1)), "timed out")
 }
 
 func tinyJPEG(t *testing.T) []byte {
@@ -1137,11 +1054,13 @@ func tinyJPEG(t *testing.T) []byte {
 
 func TestInboundPhotoIsShownToTheModel(t *testing.T) {
 	layout := testLayout(t)
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		return textResp("got the photo"), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("got the photo"), nil).Once()
 	app, bot := newTestApp(t, layout, 7, nil, llm)
 	bot.payload = tinyJPEG(t)
+	got := make(chan struct{})
+	bot.On("DownloadFile", mock.Anything, "fit", mock.Anything, mock.Anything).Return(nil).Once()
+	bot.On("SendReply", mock.Anything, textContaining("got the photo"), mock.Anything).Return(nil).Once().Run(func(mock.Arguments) { close(got) })
 	u := userUpdate(1, 7, "what is this?")
 	u.Message.Photo = []PhotoSize{
 		{FileID: "small", FileSize: 100},
@@ -1149,65 +1068,49 @@ func TestInboundPhotoIsShownToTheModel(t *testing.T) {
 		{FileID: "fit", FileSize: 4000},
 	}
 	app.acceptUpdate(u)
-	waitText(t, bot, "got the photo")
+	waitForCall(t, got)
 
-	bot.mu.Lock()
-	gotID := bot.fileID
-	bot.mu.Unlock()
-	if gotID != "fit" {
-		t.Fatalf("downloaded %q", gotID)
-	}
-	llm.mu.Lock()
-	defer llm.mu.Unlock()
+	req := llm.request(0)
 	var user *openrouter.Message
-	for i := range llm.reqs[0].Messages {
-		if llm.reqs[0].Messages[i].Role == "user" {
-			user = &llm.reqs[0].Messages[i]
+	for i := range req.Messages {
+		if req.Messages[i].Role == "user" {
+			user = &req.Messages[i]
 		}
 	}
-	if user == nil || len(user.Images) != 1 || !strings.HasPrefix(user.Images[0].URL, "data:image/jpeg;base64,") {
-		t.Fatalf("image missing: %+v", user)
-	}
-	if !strings.Contains(user.Content, "what is this?") || !strings.Contains(user.Content, "inbox/1-photo.jpg") {
-		t.Fatal(user.Content)
-	}
+	require.NotNil(t, user)
+	require.Len(t, user.Images, 1)
+	require.True(t, strings.HasPrefix(user.Images[0].URL, "data:image/jpeg;base64,"))
+	require.Contains(t, user.Content, "what is this?")
+	require.Contains(t, user.Content, "inbox/1-photo.jpg")
 	raw, err := json.Marshal(user)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), `"image_url"`) {
-		t.Fatalf("request content: %s", raw)
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"image_url"`)
 }
 
 func TestOversizedImageDocumentIsRefused(t *testing.T) {
 	layout := testLayout(t)
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		return textResp("should not run"), nil
-	}}
+	llm := newMockLLM(t)
 	app, bot := newTestApp(t, layout, 7, nil, llm)
+	refused := make(chan struct{})
+	bot.On("SendMessage", mock.Anything, textContaining("Send it as a photo instead of a file.")).Return(nil).Once().Run(func(mock.Arguments) { close(refused) })
 	u := userUpdate(1, 7, "")
 	u.Message.Document = &Document{FileID: "big", FileName: "scan.jpg", MimeType: "image/jpeg", FileSize: maxImageBytes + 1}
 	app.acceptUpdate(u)
-	waitText(t, bot, "Send it as a photo instead of a file.")
-	if llm.count() != 0 {
-		t.Fatalf("llm calls %d", llm.count())
-	}
+	waitForCall(t, refused)
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 0)
 }
 
 func TestOversizedPhotoIsRefused(t *testing.T) {
 	layout := testLayout(t)
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		return textResp("should not run"), nil
-	}}
+	llm := newMockLLM(t)
 	app, bot := newTestApp(t, layout, 7, nil, llm)
+	refused := make(chan struct{})
+	bot.On("SendMessage", mock.Anything, textContaining("That photo is too large for me to view.")).Return(nil).Once().Run(func(mock.Arguments) { close(refused) })
 	u := userUpdate(1, 7, "look")
 	u.Message.Photo = []PhotoSize{{FileID: "big", FileSize: maxImageBytes + 1}}
 	app.acceptUpdate(u)
-	waitText(t, bot, "That photo is too large for me to view.")
-	if llm.count() != 0 {
-		t.Fatalf("llm calls %d", llm.count())
-	}
+	waitForCall(t, refused)
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 0)
 }
 
 func TestSavedPhotoPathIsShownWithoutImageRel(t *testing.T) {
@@ -1261,36 +1164,27 @@ func TestImageStaysThroughToolRound(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(layout.Inbox, "1-photo.jpg"), tinyJPEG(t), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	llm := &scriptLLM{fn: toolThenText("call_x", "echo", `{}`, "described")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_x", "echo", `{}`, "described")
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			return "ok", nil
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what is this?", ImageRel: "inbox/1-photo.jpg"}}}
 	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", layout.Root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "described" {
-		t.Fatalf("reply %q", reply)
-	}
-	if len(llm.reqs) < 2 {
-		t.Fatalf("rounds %d", len(llm.reqs))
-	}
+	require.NoError(t, err)
+	require.Equal(t, "described", reply)
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
 	var found bool
-	for _, m := range llm.reqs[1].Messages {
+	for _, m := range llm.request(1).Messages {
 		if m.Role == "user" && len(m.Images) == 1 {
 			found = true
 		}
 	}
-	if !found {
-		t.Fatal("image dropped during the tool round")
-	}
+	require.True(t, found, "image dropped during the tool round")
 }
 
 func TestReadFileTextAndBinary(t *testing.T) {
@@ -1335,27 +1229,23 @@ func TestReadFileImageIsAttachedOnTheNextRequest(t *testing.T) {
 	if err := registerReadFile(reg, layout.Root); err != nil {
 		t.Fatal(err)
 	}
-	llm := &scriptLLM{fn: toolThenText("call_read", "read_file", `{"path":"inbox/1-photo.jpg"}`, "a red pixel")}
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "call_read", "read_file", `{"path":"inbox/1-photo.jpg"}`, "a red pixel")
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what is in the photo?"}}}
 	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", layout.Root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "a red pixel" {
-		t.Fatalf("reply %q", reply)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "a red pixel", reply)
+	req := llm.request(1)
 	var tool *openrouter.Message
-	for i := range llm.reqs[1].Messages {
-		if llm.reqs[1].Messages[i].Role == "tool" {
-			tool = &llm.reqs[1].Messages[i]
+	for i := range req.Messages {
+		if req.Messages[i].Role == "tool" {
+			tool = &req.Messages[i]
 		}
 	}
-	if tool == nil || len(tool.Images) != 1 || !strings.HasPrefix(tool.Images[0].URL, "data:image/jpeg;base64,") {
-		t.Fatalf("tool image: %+v", tool)
-	}
-	if strings.Contains(tool.Content, "base64,") {
-		t.Fatal("image bytes were stored in the tool text")
-	}
+	require.NotNil(t, tool)
+	require.Len(t, tool.Images, 1)
+	require.True(t, strings.HasPrefix(tool.Images[0].URL, "data:image/jpeg;base64,"))
+	require.NotContains(t, tool.Content, "base64,")
 }
 
 func TestPDFIsAttachedOnlyOnTheCurrentTurn(t *testing.T) {
@@ -1384,18 +1274,13 @@ func TestPDFIsAttachedOnlyOnTheCurrentTurn(t *testing.T) {
 }
 
 func TestRequestEnablesReasoningAndWebTools(t *testing.T) {
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		return textResp("ok"), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("ok"), nil).Once()
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what time does it open"}}}
 	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, &Registry{}, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "ok" {
-		t.Fatalf("reply %q", reply)
-	}
-	req := llm.reqs[0]
+	require.NoError(t, err)
+	require.Equal(t, "ok", reply)
+	req := llm.request(0)
 	if req.Reasoning == nil || !req.Reasoning.Enabled {
 		t.Fatal("reasoning was not enabled")
 	}
@@ -1423,83 +1308,54 @@ func TestRequestEnablesReasoningAndWebTools(t *testing.T) {
 }
 
 func TestReasoningIsPassedThroughAToolRoundAndNotSaved(t *testing.T) {
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		for _, m := range req.Messages {
-			if m.Role != "tool" {
-				continue
-			}
-			var saw bool
-			for _, am := range req.Messages {
-				if am.Role == "assistant" && am.Reasoning == "keep this thought" && string(am.ReasoningDetails) == `[{"type":"reasoning.text"}]` {
-					saw = true
-				}
-			}
-			if !saw {
-				return nil, fmt.Errorf("reasoning was not sent back with the tool result")
-			}
-			return textResp("done"), nil
-		}
-		resp := toolResp("call_1", "echo", `{}`)
-		resp.Choices[0].Message.Reasoning = "keep this thought"
-		resp.Choices[0].Message.ReasoningDetails = json.RawMessage(`[{"type":"reasoning.text"}]`)
-		return resp, nil
-	}}
+	llm := newMockLLM(t)
+	resp := toolResp("call_1", "echo", `{}`)
+	resp.Choices[0].Message.Reasoning = "keep this thought"
+	resp.Choices[0].Message.ReasoningDetails = json.RawMessage(`[{"type":"reasoning.text"}]`)
+	llm.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp("done"), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(resp, nil).Once()
 	reg := &Registry{}
-	if err := reg.Register(Tool{
+	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			return "hi", nil
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}
 	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
-	if err != nil {
-		t.Fatal(err)
+	require.NoError(t, err)
+	require.Equal(t, "done", reply)
+	var saw bool
+	for _, m := range llm.request(1).Messages {
+		if m.Role == "assistant" && m.Reasoning == "keep this thought" && string(m.ReasoningDetails) == `[{"type":"reasoning.text"}]` {
+			saw = true
+		}
 	}
-	if reply != "done" {
-		t.Fatalf("reply %q", reply)
-	}
+	require.True(t, saw, "reasoning was not sent back with the tool result")
 	raw, err := json.Marshal(msgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "keep this thought") || strings.Contains(string(raw), "reasoning") {
-		t.Fatalf("reasoning was stored: %s", raw)
-	}
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "keep this thought")
+	require.NotContains(t, string(raw), "reasoning")
 }
 
 func TestServerToolCallIsNotRunLocally(t *testing.T) {
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		resp := toolResp("call_web", "openrouter:web_search", `{"query":"hours"}`)
-		resp.Choices[0].Message.Content = "It opens at 9."
-		resp.Choices[0].Message.ToolCalls[0].Type = "openrouter:web_search"
-		return resp, nil
-	}}
+	llm := newMockLLM(t)
+	resp := toolResp("call_web", "openrouter:web_search", `{"query":"hours"}`)
+	resp.Choices[0].Message.Content = "It opens at 9."
+	resp.Choices[0].Message.ToolCalls[0].Type = "openrouter:web_search"
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(resp, nil).Once()
 	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "hours?"}}}, InboundEnvelope{Timestamp: time.Now()}, &Registry{}, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reply != "It opens at 9." {
-		t.Fatalf("reply %q", reply)
-	}
-	if llm.count() != 1 {
-		t.Fatalf("server tool was sent back to the model, rounds %d", llm.count())
-	}
+	require.NoError(t, err)
+	require.Equal(t, "It opens at 9.", reply)
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
 }
 
 func TestReplyIsQuotedInTheSameThread(t *testing.T) {
-	var saw string
-	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
-		for _, m := range req.Messages {
-			if strings.Contains(m.Content, "<reply_to") {
-				saw = m.Content
-			}
-		}
-		return textResp("Five works."), nil
-	}}
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, requestContaining("<reply_to")).Return(textResp("Five works."), nil).Once()
 	app, bot := newTestApp(t, testLayout(t), 7, nil, llm)
+	sent := make(chan struct{})
+	bot.On("SendReply", mock.Anything, textContaining("Five works."), 10).Return(nil).Once().Run(func(mock.Arguments) { close(sent) })
 	u := userUpdate(10, 7, "Can we leave at five?")
 	u.Message.ReplyToMessage = &Message{
 		MessageID: 3,
@@ -1507,18 +1363,10 @@ func TestReplyIsQuotedInTheSameThread(t *testing.T) {
 		From:      &User{ID: 8, Username: "ankita"},
 	}
 	app.acceptUpdate(u)
-	waitText(t, bot, "Five works.")
-	if !strings.Contains(saw, `<reply_to message_id="3" sender="ankita">Flight leaves at 7:10.</reply_to>`) {
-		t.Fatal(saw)
-	}
-	if !strings.Contains(saw, "Can we leave at five?") {
-		t.Fatal(saw)
-	}
-	bot.mu.Lock()
-	defer bot.mu.Unlock()
-	if len(bot.replies) != 1 || bot.replies[0] != 10 {
-		t.Fatalf("replies %v", bot.replies)
-	}
+	waitForCall(t, sent)
+	saw := requestText(llm.request(0))
+	require.Contains(t, saw, `<reply_to message_id="3" sender="ankita">Flight leaves at 7:10.</reply_to>`)
+	require.Contains(t, saw, "Can we leave at five?")
 }
 
 func TestReplyQuoteIsEscapedAndCapped(t *testing.T) {

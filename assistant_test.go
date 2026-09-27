@@ -434,6 +434,42 @@ func TestSplitTelegramText(t *testing.T) {
 	}
 }
 
+func TestTelegramHTML(t *testing.T) {
+	got := telegramHTML("Hello *world* and _there_.\n# A title\n**strong**\nsender_id stays\n<a>")
+	for _, want := range []string{"<b>world</b>", "<i>there</i>", "<b>A title</b>", "<b>strong</b>", "sender_id stays", "&lt;a&gt;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %q", want, got)
+		}
+	}
+	if strings.Contains(got, "#") || strings.Contains(got, "**") {
+		t.Fatal(got)
+	}
+}
+
+func TestSendMessageFallsBackWhenHTMLIsRejected(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		bodies = append(bodies, fmt.Sprint(body["parse_mode"])+" "+fmt.Sprint(body["text"]))
+		if body["parse_mode"] == "HTML" {
+			fmt.Fprint(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	t.Cleanup(srv.Close)
+	bot := &TelegramBot{Token: "token", BaseURL: srv.URL}
+	if err := bot.SendMessage(1, "Hello *world*"); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 2 || !strings.Contains(bodies[0], "HTML") || !strings.Contains(bodies[1], "Hello *world*") {
+		t.Fatalf("bodies %v", bodies)
+	}
+}
+
 func TestCommandOf(t *testing.T) {
 	if commandOf("/Cancel@ChandraBot now") != "cancel" {
 		t.Fatal(commandOf("/Cancel@ChandraBot now"))

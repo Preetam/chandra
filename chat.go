@@ -435,6 +435,12 @@ The user can send /cancel to stop the current task and /reset to clear this chat
 		nowTZ.Format("2006-01-02 15:04 MST"), timezone)
 
 	sys += "\n\n<always>\n" + xmlEscape(always) + "\n</always>"
+	sys += `
+
+Reply format:
+These replies are read on a phone. Use short paragraphs.
+*Bold* and _italic_ render. Use them for a few words, not whole sentences. Do not use headings, tables, or nested outlines.
+A list is a few short lines. An older note that says not to use bold was about raw Markdown, which does not render here.`
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}

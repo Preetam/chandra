@@ -1,0 +1,436 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/Preetam/chandra/openrouter"
+)
+
+const logContentMax = 4000
+
+const (
+	maxTranscriptMsgs      = 100
+	tokenThreshold         = 200_000
+	toolCompressThreshold  = 120_000
+	bytesPerToken          = 4
+	maxToolResultChars     = 32000
+	maxToolRoundLoops      = 32
+	maxToolCompressIters   = 12
+	defaultOpenRouterModel = "nvidia/nemotron-3-nano-30b-a3b:free"
+	summarizeCompressTemp  = 0.2
+)
+
+func estimateMsgBytes(m Msg) int {
+	n := len(m.Role) + len(m.Content) + 16
+	for _, tc := range m.ToolCalls {
+		n += len(tc.ID) + len(tc.Type) + len(tc.Function.Name) + len(tc.Function.Arguments) + 32
+	}
+	if m.Role == "tool" {
+		n += len(m.ToolCallID)
+	}
+	return n
+}
+
+func estimateTokens(t ChatThread) int {
+	n := 0
+	if t.Summary != "" {
+		n += len(t.Summary)
+	}
+	for _, m := range t.Msgs {
+		n += estimateMsgBytes(m)
+	}
+	return n / bytesPerToken
+}
+
+func truncateToolResultForPersist(s string) string {
+	if len(s) <= maxToolResultChars {
+		return s
+	}
+	note := fmt.Sprintf("\n\n[truncated from %d chars]", len(s))
+	room := maxToolResultChars - len(note)
+	if room < 0 {
+		room = 0
+	}
+	return s[:room] + note
+}
+
+func msgToTranscriptLine(m Msg) string {
+	switch m.Role {
+	case "tool":
+		return fmt.Sprintf("tool (%s): %s", m.ToolCallID, m.Content)
+	case "assistant":
+		if len(m.ToolCalls) == 0 {
+			return "assistant: " + m.Content
+		}
+		var b strings.Builder
+		b.WriteString("assistant: ")
+		b.WriteString(m.Content)
+		b.WriteString(" | tool_calls:")
+		for _, tc := range m.ToolCalls {
+			b.WriteString(" ")
+			b.WriteString(tc.Function.Name)
+			b.WriteString("(")
+			b.WriteString(tc.Function.Arguments)
+			b.WriteString(")")
+		}
+		return b.String()
+	case "user":
+		return "user: " + m.Content
+	default:
+		return m.Role + ": " + m.Content
+	}
+}
+
+func lastUserMessageIndex(msgs []Msg) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			return i
+		}
+	}
+	return -1
+}
+
+func inferToolNameFrom(msgs []Msg, toolIdx int) string {
+	if toolIdx < 0 || toolIdx >= len(msgs) || msgs[toolIdx].Role != "tool" {
+		return ""
+	}
+	id := msgs[toolIdx].ToolCallID
+	for i := toolIdx - 1; i >= 0; i-- {
+		if msgs[i].Role != "assistant" {
+			continue
+		}
+		for _, tc := range msgs[i].ToolCalls {
+			if tc.ID == id {
+				return tc.Function.Name
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeToolCalls(tcs []openrouter.ToolCall) []openrouter.ToolCall {
+	if len(tcs) == 0 {
+		return nil
+	}
+	out := make([]openrouter.ToolCall, len(tcs))
+	copy(out, tcs)
+	for i := range out {
+		if out[i].Type == "" {
+			out[i].Type = "function"
+		}
+	}
+	return out
+}
+
+// msgsToOpenRouter converts stored messages. If env is non-nil, the last user
+// message is wrapped with inbound metadata.
+func msgsToOpenRouter(msgs []Msg, env *InboundEnvelope) []openrouter.Message {
+	lastU := -1
+	if env != nil {
+		lastU = lastUserMessageIndex(msgs)
+	}
+	out := make([]openrouter.Message, 0, len(msgs))
+	for i, m := range msgs {
+		content := m.Content
+		if env != nil && m.Role == "user" && i == lastU {
+			content = formatEnvelope(*env, m.Content)
+		}
+		om := openrouter.Message{Role: m.Role, Content: content}
+		if len(m.ToolCalls) > 0 {
+			om.ToolCalls = normalizeToolCalls(m.ToolCalls)
+		}
+		if m.Role == "tool" {
+			om.ToolCallID = m.ToolCallID
+			om.Name = m.Name
+			if om.Name == "" {
+				om.Name = inferToolNameFrom(msgs, i)
+			}
+		}
+		out = append(out, om)
+	}
+	return out
+}
+
+func findFirstCompressibleToolBlock(msgs []Msg) (int, int, bool) {
+	for i := 0; i < len(msgs); i++ {
+		if msgs[i].Role != "assistant" || len(msgs[i].ToolCalls) == 0 {
+			continue
+		}
+		start := i
+		j := i
+		for {
+			if j >= len(msgs) {
+				return 0, 0, false
+			}
+			a := msgs[j]
+			if a.Role != "assistant" || len(a.ToolCalls) == 0 {
+				return 0, 0, false
+			}
+			j++
+			for _, tc := range a.ToolCalls {
+				if j >= len(msgs) || msgs[j].Role != "tool" || msgs[j].ToolCallID != tc.ID {
+					return 0, 0, false
+				}
+				j++
+			}
+			if j >= len(msgs) {
+				return 0, 0, false
+			}
+			next := msgs[j]
+			if next.Role == "assistant" && len(next.ToolCalls) == 0 {
+				return start, j, true
+			}
+			if next.Role == "assistant" && len(next.ToolCalls) > 0 {
+				continue
+			}
+			return 0, 0, false
+		}
+	}
+	return 0, 0, false
+}
+
+func summarizeToolSegmentWithLLM(ctx context.Context, client *openrouter.Client, model string, segment []Msg) (string, error) {
+	var sb strings.Builder
+	for _, m := range segment {
+		sb.WriteString(msgToTranscriptLine(m))
+		sb.WriteString("\n")
+	}
+	t := summarizeCompressTemp
+	resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
+		Model: model,
+		Messages: []openrouter.Message{
+			{Role: "system", Content: "You compress tool-call transcripts for the assistant's memory. Output 2–8 short sentences or bullet points. Preserve tool names, important arguments, and outcomes. Do not invent facts. No preamble."},
+			{Role: "user", Content: sb.String()},
+		},
+		Temperature: &t,
+	})
+	if err != nil {
+		return "", err
+	}
+	summary := strings.TrimSpace(resp.Choices[0].Message.Content)
+	slog.Info("llm message",
+		"role", "assistant",
+		"purpose", "compress_tools",
+		"model", model,
+		"content", clipForLog(summary),
+	)
+	return summary, nil
+}
+
+func maybeCompressToolRounds(ctx context.Context, client *openrouter.Client, model string, thread *ChatThread) error {
+	for iter := 0; iter < maxToolCompressIters && estimateTokens(*thread) > toolCompressThreshold; iter++ {
+		start, finalIdx, ok := findFirstCompressibleToolBlock(thread.Msgs)
+		if !ok {
+			return nil
+		}
+		summary, err := summarizeToolSegmentWithLLM(ctx, client, model, thread.Msgs[start:finalIdx])
+		if err != nil {
+			return err
+		}
+		if summary == "" {
+			summary = "[Earlier tool activity omitted]"
+		}
+		combined := "[Earlier tool activity — summarized]\n\n" + summary
+		newMsgs := make([]Msg, 0, len(thread.Msgs)-finalIdx+start+2)
+		newMsgs = append(newMsgs, thread.Msgs[:start]...)
+		newMsgs = append(newMsgs, Msg{Role: "assistant", Content: combined})
+		newMsgs = append(newMsgs, thread.Msgs[finalIdx:]...)
+		thread.Msgs = newMsgs
+	}
+	return nil
+}
+
+func maybeSummarize(ctx context.Context, client *openrouter.Client, model string, thread *ChatThread) error {
+	running := 0
+	threshold := tokenThreshold / 2
+	splitIdx := -1
+	for i, m := range thread.Msgs {
+		if m.Role == "user" && running > threshold {
+			splitIdx = i
+			break
+		}
+		running += estimateMsgBytes(m) / bytesPerToken
+	}
+	if splitIdx <= 0 {
+		return nil
+	}
+	toSum := thread.Msgs[:splitIdx]
+	keep := thread.Msgs[splitIdx:]
+	if len(toSum) < 3 {
+		return nil
+	}
+
+	var sb strings.Builder
+	for _, m := range toSum {
+		sb.WriteString(msgToTranscriptLine(m))
+		sb.WriteString("\n")
+	}
+
+	resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
+		Model: model,
+		Messages: []openrouter.Message{
+			{Role: "system", Content: "Summarize this conversation transcript into a concise paragraph. Include user goals, tool usage and outcomes when relevant, key facts, decisions, and open questions. Output only the summary."},
+			{Role: "user", Content: sb.String()},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	summary := resp.Choices[0].Message.Content
+	slog.Info("llm message",
+		"role", "assistant",
+		"purpose", "summarize_thread",
+		"model", model,
+		"content", clipForLog(summary),
+	)
+
+	prev := ""
+	if thread.Summary != "" {
+		prev = thread.Summary + "\n\n"
+	}
+	thread.Summary = prev + "Earlier conversation summary: " + summary
+	thread.Msgs = keep
+	return nil
+}
+
+func formatEnvelope(env InboundEnvelope, userText string) string {
+	loc := loadTimezone()
+	ts := env.Timestamp.In(loc).Format("2006-01-02 15:04:05 MST")
+	meta, _ := json.Marshal(map[string]any{
+		"schema":     "chandra.inbound_meta.v1",
+		"message_id": env.MessageID,
+		"chat_id":    env.ChatID,
+		"channel":    env.Channel,
+		"timestamp":  env.Timestamp.Format(time.RFC3339),
+	})
+	return fmt.Sprintf("System: [%s] Telegram message (chat_id=%d, message_id=%d) from %s\n\nInbound context (trusted metadata):\n%s\n\n---\n%s",
+		ts, env.ChatID, env.MessageID, env.Sender, meta, userText)
+}
+
+func buildSystemPrompt(nowTZ time.Time, memCtx string, thread ChatThread) string {
+	sys := fmt.Sprintf(`Current date and time: %s (%s)
+
+You are Chandra, a personal assistant on Telegram. Be concise, direct, and actionable.
+Follow the standing instructions in ALWAYS.md below.
+
+Every turn must end with a non-empty reply the user can read. After tools, briefly confirm what you did.
+
+Memory:
+- ALWAYS.md: durable preferences and rules (read_always / append_always / write_always).
+- Daily notes under data/memories/daily (update_daily_memory / write_daily_memory / read_memories / search_memories).
+- Weekly files are created by the system by concatenating that week’s dailies (not LLM-summarized).`,
+		nowTZ.Format("2006-01-02 15:04 MST"), timezone)
+
+	if memCtx != "" {
+		sys += "\n\n" + memCtx
+	}
+	if thread.Summary != "" {
+		sys += "\n\n[Earlier context]\n" + thread.Summary
+	}
+	return sys
+}
+
+func chatWithTools(ctx context.Context, client *openrouter.Client, model string, thread ChatThread, memCtx string, env InboundEnvelope, layout DataLayout) ([]Msg, string, error) {
+	tools := allTools()
+	nowTZ := time.Now().In(loadTimezone())
+	sysContent := buildSystemPrompt(nowTZ, memCtx, thread)
+
+	if i := lastUserMessageIndex(thread.Msgs); i >= 0 {
+		slog.Info("llm message",
+			"role", "user",
+			"chat_id", env.ChatID,
+			"message_id", env.MessageID,
+			"sender", env.Sender,
+			"content", clipForLog(thread.Msgs[i].Content),
+		)
+	}
+
+	var turnMsgs []Msg
+	for round := 0; round < maxToolRoundLoops; round++ {
+		msgs := append([]openrouter.Message{{Role: "system", Content: sysContent}},
+			append(msgsToOpenRouter(thread.Msgs, &env), msgsToOpenRouter(turnMsgs, nil)...)...)
+
+		resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
+			Model:      model,
+			Messages:   msgs,
+			Tools:      tools,
+			ToolChoice: "auto",
+		})
+		if err != nil {
+			return nil, "", err
+		}
+
+		choice := resp.Choices[0].Message
+		if len(choice.ToolCalls) == 0 {
+			reply := strings.TrimSpace(choice.Content)
+			slog.Info("llm message",
+				"role", "assistant",
+				"round", round,
+				"model", model,
+				"content", clipForLog(reply),
+			)
+			turnMsgs = append(turnMsgs, Msg{Role: "assistant", Content: choice.Content})
+			return turnMsgs, reply, nil
+		}
+
+		slog.Info("llm message",
+			"role", "assistant",
+			"round", round,
+			"model", model,
+			"content", clipForLog(choice.Content),
+			"tool_call_count", len(choice.ToolCalls),
+		)
+		for _, tc := range choice.ToolCalls {
+			slog.Info("llm tool call",
+				"round", round,
+				"tool_call_id", tc.ID,
+				"name", tc.Function.Name,
+				"arguments", clipForLog(tc.Function.Arguments),
+			)
+		}
+
+		turnMsgs = append(turnMsgs, Msg{
+			Role:      "assistant",
+			Content:   choice.Content,
+			ToolCalls: choice.ToolCalls,
+		})
+		for _, tc := range choice.ToolCalls {
+			args := parseToolArgs(tc.Function.Arguments)
+			out := truncateToolResultForPersist(dispatchTool(tc.Function.Name, args, layout))
+			slog.Info("llm tool result",
+				"round", round,
+				"tool_call_id", tc.ID,
+				"name", tc.Function.Name,
+				"content", clipForLog(out),
+				"content_len", len(out),
+			)
+			turnMsgs = append(turnMsgs, Msg{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Function.Name,
+				Content:    out,
+			})
+		}
+	}
+	return nil, "", fmt.Errorf("tool loop exceeded %d rounds", maxToolRoundLoops)
+}
+
+func clipForLog(s string) string {
+	if len(s) <= logContentMax {
+		return s
+	}
+	return s[:logContentMax] + "…"
+}
+
+func ensureTelegramReply(s string) string {
+	if strings.TrimSpace(s) != "" {
+		return s
+	}
+	return "I handled that internally but didn’t produce reply text—try asking again, or I can restate what changed."
+}

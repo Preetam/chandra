@@ -917,6 +917,30 @@ func TestWrapUserMessageEscapes(t *testing.T) {
 	if !strings.Contains(out, `sender="a&quot;b"`) || !strings.Contains(out, "1 &lt; 2") || !strings.HasSuffix(out, "</message>") {
 		t.Fatal(out)
 	}
+	if strings.Contains(out, "<caption>") || strings.Contains(out, "<attachment") {
+		t.Fatal(out)
+	}
+}
+
+func TestWrapAttachmentAndCaption(t *testing.T) {
+	out := wrapUserMessage(Msg{
+		Content:    "Can you see this",
+		AttachRel:  "inbox/320-photo.jpg",
+		AttachMIME: "image/jpeg",
+	})
+	if !strings.Contains(out, "<caption>Can you see this</caption>") {
+		t.Fatal(out)
+	}
+	if !strings.Contains(out, `<attachment path="inbox/320-photo.jpg" mime="image/jpeg"/>`) {
+		t.Fatal(out)
+	}
+	legacy := wrapUserMessage(Msg{Content: "Can you see this\n\nAttached file saved at inbox/320-photo.jpg."})
+	if !strings.Contains(legacy, "<caption>Can you see this</caption>") || !strings.Contains(legacy, `<attachment path="inbox/320-photo.jpg"/>`) {
+		t.Fatal(legacy)
+	}
+	if strings.Contains(legacy, "Attached file saved at") {
+		t.Fatal(legacy)
+	}
 }
 
 func TestToolTimeoutReportedToModel(t *testing.T) {

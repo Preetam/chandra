@@ -33,9 +33,14 @@ func main() {
 	if model == "" {
 		model = defaultOpenRouterModel
 	}
-	allowed, err := parseUserID(os.Getenv("TELEGRAM_USER_ID"))
+	allowed, err := parseUserIDs(os.Getenv("TELEGRAM_USER_ID"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "TELEGRAM_USER_ID: %v\n", err)
+		os.Exit(1)
+	}
+	groupID, err := parseGroupID(os.Getenv("TELEGRAM_GROUP_ID"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "TELEGRAM_GROUP_ID: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -73,6 +78,7 @@ func main() {
 		layout:   layout,
 		registry: registry,
 		allowed:  allowed,
+		groupID:  groupID,
 		state:    state,
 		root:     ctx,
 		runs:     map[string]*chatRun{},

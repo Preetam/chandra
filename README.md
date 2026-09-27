@@ -7,7 +7,7 @@ Personal Telegram assistant. One Go binary. It keeps a conversation per chat and
 - Chats with you on Telegram, with follow-up context saved in `state.json`
 - Calls registered Go tools, then answers from their results
 - Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back
-- Answers only `TELEGRAM_USER_ID`, and only in a private chat
+- Answers only the user ids in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.
 
 `/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation.
 

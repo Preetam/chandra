@@ -306,7 +306,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	thread := a.state.getOrInitThread(chatKey)
 	thread.Pending = nil
-	thread.Msgs = append(thread.Msgs, Msg{Role: "user", Content: text})
+	thread.Msgs = append(thread.Msgs, userMessage(u.Message, text))
 	if len(thread.Msgs) > maxTranscriptMsgs {
 		thread.Msgs = thread.Msgs[len(thread.Msgs)-maxTranscriptMsgs:]
 	}
@@ -342,7 +342,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	sink := &FileSink{}
 	turnCtx = WithFileSink(turnCtx, sink)
-	turnMsgs, reply, pending, err := chatWithTools(turnCtx, a.llm, a.model, snapshot, env, a.registry)
+	turnMsgs, reply, pending, err := chatWithTools(turnCtx, a.llm, a.model, snapshot, env, a.registry, loadAlways(a.layout.AlwaysMD))
 	// A turn that did not finish must not leave a confirmable action behind.
 	if err != nil || ctx.Err() != nil {
 		pending = nil
@@ -391,7 +391,7 @@ func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update)
 	thread := a.state.getOrInitThread(chatKey)
 	pending := thread.Pending
 	thread.Pending = nil
-	thread.Msgs = append(thread.Msgs, Msg{Role: "user", Content: strings.TrimSpace(u.Message.Text)})
+	thread.Msgs = append(thread.Msgs, userMessage(u.Message, strings.TrimSpace(messageText(u.Message))))
 	a.state.Threads[chatKey] = thread
 	if err := saveState(a.layout.State, a.state); err != nil {
 		thread.Pending = pending
@@ -475,6 +475,21 @@ func (a *app) deliver(ctx context.Context, chatID int64, text string, files []Ou
 			_ = a.bot.SendMessage(chatID, "I couldn't send "+filepath.Base(f.Path)+".")
 		}
 	}
+}
+
+func userMessage(m *Message, text string) Msg {
+	msg := Msg{
+		Role:      "user",
+		Content:   text,
+		Sender:    senderLabel(m),
+		ChatID:    m.Chat.ID,
+		MessageID: m.MessageID,
+		Time:      time.Unix(m.Date, 0).UTC().Format(time.RFC3339),
+	}
+	if m.From != nil {
+		msg.SenderID = m.From.ID
+	}
+	return msg
 }
 
 func messageText(m *Message) string {

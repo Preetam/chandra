@@ -4,7 +4,8 @@ Personal Telegram assistant. One Go binary. It keeps a conversation per chat and
 
 ## What it does
 
-- Chats with you on Telegram, with follow-up context saved in `state.json`
+- Chats with you on Telegram, with follow-up context saved in `state.json`. Each user message is sent to the model as `<message sender="..." sender_id="...">`
+- Loads `ALWAYS.md` on every turn. `read_always` and `write_always` read and replace that file
 - Calls registered Go tools, then answers from their results
 - Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back
 - Answers only the user ids in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.

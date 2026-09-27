@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,7 +87,11 @@ func msgToTranscriptLine(m Msg) string {
 		}
 		return b.String()
 	case "user":
-		return "user: " + m.Content
+		who := m.Sender
+		if who == "" {
+			who = "user"
+		}
+		return who + ": " + m.Content
 	default:
 		return m.Role + ": " + m.Content
 	}
@@ -134,18 +138,14 @@ func normalizeToolCalls(tcs []openrouter.ToolCall) []openrouter.ToolCall {
 	return out
 }
 
-// msgsToOpenRouter converts stored messages. If env is non-nil, the last user
-// message is wrapped with inbound metadata.
-func msgsToOpenRouter(msgs []Msg, env *InboundEnvelope) []openrouter.Message {
-	lastU := -1
-	if env != nil {
-		lastU = lastUserMessageIndex(msgs)
-	}
+// msgsToOpenRouter converts stored messages. User messages are wrapped in
+// <message> so the model sees who sent each one.
+func msgsToOpenRouter(msgs []Msg) []openrouter.Message {
 	out := make([]openrouter.Message, 0, len(msgs))
 	for i, m := range msgs {
 		content := m.Content
-		if env != nil && m.Role == "user" && i == lastU {
-			content = formatEnvelope(*env, m.Content)
+		if m.Role == "user" {
+			content = wrapUserMessage(m)
 		}
 		om := openrouter.Message{Role: m.Role, Content: content}
 		if len(m.ToolCalls) > 0 {
@@ -306,26 +306,59 @@ func maybeSummarize(ctx context.Context, client completer, model string, thread 
 	return nil
 }
 
-func formatEnvelope(env InboundEnvelope, userText string) string {
-	loc := loadTimezone()
-	ts := env.Timestamp.In(loc).Format("2006-01-02 15:04:05 MST")
-	meta, _ := json.Marshal(map[string]any{
-		"schema":     "chandra.inbound_meta.v1",
-		"message_id": env.MessageID,
-		"chat_id":    env.ChatID,
-		"channel":    env.Channel,
-		"timestamp":  env.Timestamp.Format(time.RFC3339),
-	})
-	return fmt.Sprintf("System: [%s] Telegram message (chat_id=%d, message_id=%d) from %s\n\nInbound context (trusted metadata):\n%s\n\n---\n%s",
-		ts, env.ChatID, env.MessageID, env.Sender, meta, userText)
+func wrapUserMessage(m Msg) string {
+	var b strings.Builder
+	b.WriteString("<message")
+	writeAttr(&b, "sender", m.Sender)
+	if m.SenderID != 0 {
+		writeAttr(&b, "sender_id", strconv.FormatInt(m.SenderID, 10))
+	}
+	if m.ChatID != 0 {
+		writeAttr(&b, "chat_id", strconv.FormatInt(m.ChatID, 10))
+	}
+	if m.MessageID != 0 {
+		writeAttr(&b, "message_id", strconv.Itoa(m.MessageID))
+	}
+	writeAttr(&b, "time", m.Time)
+	b.WriteString(">\n")
+	b.WriteString(xmlEscape(m.Content))
+	b.WriteString("\n</message>")
+	return b.String()
 }
 
-func buildSystemPrompt(nowTZ time.Time, thread ChatThread) string {
+func writeAttr(b *strings.Builder, name, value string) {
+	if value == "" {
+		return
+	}
+	b.WriteByte(' ')
+	b.WriteString(name)
+	b.WriteString(`="`)
+	b.WriteString(xmlEscape(value))
+	b.WriteByte('"')
+}
+
+func xmlEscape(s string) string {
+	return strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+	).Replace(s)
+}
+
+func buildSystemPrompt(nowTZ time.Time, thread ChatThread, always string) string {
 	sys := fmt.Sprintf(`Current date and time: %s (%s)
 
 You are Chandra, a personal assistant on Telegram. Be concise and direct.
 Use a tool when it can do the task. After tools, reply with what you found or did.
 Do not invent tool results. If a tool returns an error, say so.
+
+People:
+Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. The last <message> is the one to answer.
+
+Standing instructions:
+ALWAYS.md is loaded below on every turn.
+read_always returns the file. write_always replaces the entire file; pass the full text you want kept.
 
 Files:
 - Files the user sends are saved under inbox/, and the message includes that relative path.
@@ -335,16 +368,17 @@ If a tool result says confirmation is required, ask the user to reply /confirm. 
 The user can send /cancel to stop the current task and /reset to clear this chat.`,
 		nowTZ.Format("2006-01-02 15:04 MST"), timezone)
 
+	sys += "\n\n<always>\n" + xmlEscape(always) + "\n</always>"
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}
 	return sys
 }
 
-func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry) ([]Msg, string, *PendingTool, error) {
+func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry, always string) ([]Msg, string, *PendingTool, error) {
 	tools := reg.Definitions()
 	nowTZ := time.Now().In(loadTimezone())
-	sysContent := buildSystemPrompt(nowTZ, thread)
+	sysContent := buildSystemPrompt(nowTZ, thread, always)
 
 	if i := lastUserMessageIndex(thread.Msgs); i >= 0 {
 		slog.Info("llm message",
@@ -362,7 +396,7 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 			return turnMsgs, "", pending, err
 		}
 		msgs := append([]openrouter.Message{{Role: "system", Content: sysContent}},
-			append(msgsToOpenRouter(thread.Msgs, &env), msgsToOpenRouter(turnMsgs, nil)...)...)
+			append(msgsToOpenRouter(thread.Msgs), msgsToOpenRouter(turnMsgs)...)...)
 
 		resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
 			Model:      model,

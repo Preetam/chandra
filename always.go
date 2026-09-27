@@ -52,9 +52,22 @@ func loadAlways(path string) string {
 }
 
 type alwaysEdit struct {
-	old string
-	new string
+	old   string
+	new   string
+	mode  editPick
+	count int
 }
+
+// editPick chooses which matches of old_text are replaced.
+// The default requires the text to appear once.
+type editPick int
+
+const (
+	editOnce editPick = iota
+	editAll
+	editIndex
+	editTimes
+)
 
 type alwaysSpan struct {
 	start int
@@ -82,9 +95,10 @@ func registerAlwaysTools(r *Registry, path string) error {
 	}
 	return r.Register(Tool{
 		Name: "edit_always",
-		Description: "Change ALWAYS.md. Each old_text must appear once. An empty new_text removes that passage. " +
-			"An empty old_text appends new_text, which is also how to fill an empty file. " +
-			"A small change does not need the rest of the file. The edit is loaded on the next message.",
+		Description: "Change ALWAYS.md. old_text must appear once unless index or times is set. " +
+			"index chooses one match, starting at 0. times chooses how many matches from the start. -1 for either replaces every match. " +
+			"An empty new_text removes the passage. An empty old_text appends new_text, including on an empty file. " +
+			"The edit is loaded on the next message.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -94,8 +108,10 @@ func registerAlwaysTools(r *Registry, path string) error {
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"old_text": map[string]any{"type": "string", "description": "Exact text that appears once. Empty appends new_text to the end."},
-							"new_text": map[string]any{"type": "string", "description": "Replacement. Empty removes old_text. With an empty old_text, this is appended."},
+							"old_text": map[string]any{"type": "string", "description": "Exact text. Empty appends new_text to the end."},
+							"new_text": map[string]any{"type": "string", "description": "Replacement. Empty removes the matched text."},
+							"index":    map[string]any{"type": "integer", "description": "Which match to replace, starting at 0. -1 replaces every match."},
+							"times":    map[string]any{"type": "integer", "description": "How many matches to replace from the start. -1 replaces every match."},
 						},
 						"required": []string{"old_text", "new_text"},
 					},
@@ -154,7 +170,35 @@ func parseAlwaysEdits(args map[string]any) ([]alwaysEdit, error) {
 		if !okOld || !okNew {
 			return nil, fmt.Errorf("change %d needs old_text and new_text", i+1)
 		}
-		out = append(out, alwaysEdit{old: old, new: newText})
+		edit := alwaysEdit{old: old, new: newText}
+		index, hasIndex, err := editInt(m, "index")
+		if err != nil {
+			return nil, fmt.Errorf("change %d: %w", i+1, err)
+		}
+		times, hasTimes, err := editInt(m, "times")
+		if err != nil {
+			return nil, fmt.Errorf("change %d: %w", i+1, err)
+		}
+		if hasIndex && hasTimes {
+			return nil, fmt.Errorf("change %d has both index and times", i+1)
+		}
+		switch {
+		case hasIndex && index == -1, hasTimes && times == -1:
+			edit.mode = editAll
+		case hasIndex:
+			if index < 0 {
+				return nil, fmt.Errorf("change %d index must be at least 0, or -1 for all", i+1)
+			}
+			edit.mode = editIndex
+			edit.count = index
+		case hasTimes:
+			if times < 1 {
+				return nil, fmt.Errorf("change %d times must be at least 1, or -1 for all", i+1)
+			}
+			edit.mode = editTimes
+			edit.count = times
+		}
+		out = append(out, edit)
 	}
 	return out, nil
 }
@@ -166,21 +210,26 @@ func applyAlwaysEdits(current string, edits []alwaysEdit) (string, error) {
 	var appended []string
 	for i, edit := range edits {
 		if edit.old == "" {
+			if edit.mode != editOnce {
+				return "", fmt.Errorf("change %d cannot use index or times when appending", i+1)
+			}
 			if edit.new == "" {
 				return "", fmt.Errorf("change %d is empty", i+1)
 			}
 			appended = append(appended, edit.new)
 			continue
 		}
-		n := strings.Count(current, edit.old)
-		if n == 0 {
+		hits := matchStarts(current, edit.old)
+		if len(hits) == 0 {
 			return "", fmt.Errorf("change %d was not found: %s", i+1, quoteForError(edit.old))
 		}
-		if n != 1 {
-			return "", fmt.Errorf("change %d matched %d times; include more surrounding text: %s", i+1, n, quoteForError(edit.old))
+		chosen, err := chooseMatches(hits, edit, i+1)
+		if err != nil {
+			return "", err
 		}
-		start := strings.Index(current, edit.old)
-		spans = append(spans, alwaysSpan{start: start, end: start + len(edit.old), text: edit.new})
+		for _, start := range chosen {
+			spans = append(spans, alwaysSpan{start: start, end: start + len(edit.old), text: edit.new})
+		}
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
 	for i := 1; i < len(spans); i++ {
@@ -197,6 +246,55 @@ func applyAlwaysEdits(current string, edits []alwaysEdit) (string, error) {
 		next += extra
 	}
 	return next, nil
+}
+
+func matchStarts(s, sub string) []int {
+	var starts []int
+	from := 0
+	for from <= len(s) {
+		i := strings.Index(s[from:], sub)
+		if i < 0 {
+			return starts
+		}
+		start := from + i
+		starts = append(starts, start)
+		from = start + len(sub)
+	}
+	return starts
+}
+
+func chooseMatches(hits []int, edit alwaysEdit, n int) ([]int, error) {
+	switch edit.mode {
+	case editAll:
+		return hits, nil
+	case editIndex:
+		if edit.count >= len(hits) {
+			return nil, fmt.Errorf("change %d index %d is out of range; %d matches", n, edit.count, len(hits))
+		}
+		return []int{hits[edit.count]}, nil
+	case editTimes:
+		if edit.count > len(hits) {
+			return nil, fmt.Errorf("change %d asked for %d replacements but found %d", n, edit.count, len(hits))
+		}
+		return hits[:edit.count], nil
+	default:
+		if len(hits) != 1 {
+			return nil, fmt.Errorf("change %d matched %d times; set index or times, or -1 for all: %s", n, len(hits), quoteForError(edit.old))
+		}
+		return hits, nil
+	}
+}
+
+func editInt(m map[string]any, key string) (int, bool, error) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false, nil
+	}
+	f, ok := v.(float64)
+	if !ok || f != float64(int(f)) {
+		return 0, false, fmt.Errorf("%s must be an integer", key)
+	}
+	return int(f), true, nil
 }
 
 func quoteForError(s string) string {

@@ -381,7 +381,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 		if saveErr != nil {
 			_ = a.bot.SendMessage(chatID, "I have an answer, but I couldn't save the conversation.")
 		}
-		a.deliver(ctx, chatID, ensureTelegramReply(reply), sink.Files())
+		a.deliver(ctx, chatID, u.Message.MessageID, ensureTelegramReply(reply), sink.Files())
 	}
 }
 
@@ -453,12 +453,18 @@ func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update)
 		_ = a.bot.SendMessage(chatID, "That action failed.")
 		return
 	}
-	a.deliver(ctx, chatID, out, sink.Files())
+	a.deliver(ctx, chatID, u.Message.MessageID, out, sink.Files())
 }
 
-func (a *app) deliver(ctx context.Context, chatID int64, text string, files []OutboundFile) {
+func (a *app) deliver(ctx context.Context, chatID int64, replyTo int, text string, files []OutboundFile) {
 	if strings.TrimSpace(text) != "" {
-		if err := a.bot.SendMessage(chatID, text); err != nil {
+		var err error
+		if replyTo != 0 {
+			err = a.bot.SendReply(chatID, text, replyTo)
+		} else {
+			err = a.bot.SendMessage(chatID, text)
+		}
+		if err != nil {
 			slog.Error("send message", "err", err.Error())
 		}
 	}
@@ -507,7 +513,31 @@ func userMessage(m *Message, text string, saved savedFile) Msg {
 	if m.From != nil {
 		msg.SenderID = m.From.ID
 	}
+	if id, sender, quote, ok := replyTarget(m); ok {
+		msg.ReplyToID = id
+		msg.ReplyToSender = sender
+		msg.ReplyToText = quote
+	}
 	return msg
+}
+
+const replyQuoteRunes = 200
+
+func replyTarget(m *Message) (id int, sender, text string, ok bool) {
+	if m == nil || m.ReplyToMessage == nil || m.ReplyToMessage.MessageID == 0 {
+		return 0, "", "", false
+	}
+	parent := m.ReplyToMessage
+	return parent.MessageID, senderLabel(parent), trimQuote(messageText(parent), replyQuoteRunes), true
+}
+
+func trimQuote(s string, max int) string {
+	s = strings.TrimSpace(s)
+	r := []rune(s)
+	if max <= 0 || len(r) <= max {
+		return s
+	}
+	return strings.TrimSpace(string(r[:max])) + "…"
 }
 
 func messageText(m *Message) string {

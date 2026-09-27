@@ -92,3 +92,42 @@ func TestIsRateLimitHTTP(t *testing.T) {
 		t.Fatal("400 not rate limit")
 	}
 }
+
+func TestReasoningRoundTripsWithoutEnteringContent(t *testing.T) {
+	raw := []byte(`{"role":"assistant","content":"nine","reasoning":"checked the page","reasoning_details":[{"type":"reasoning.text"}]}`)
+	var msg Message
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Content != "nine" || msg.Reasoning != "checked the page" {
+		t.Fatalf("%+v", msg)
+	}
+	out, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"reasoning":"checked the page"`) || strings.Contains(string(out), "checked the page") && strings.Count(string(out), "checked the page") != 1 {
+		t.Fatalf("%s", out)
+	}
+}
+
+func TestServerToolOmitsFunction(t *testing.T) {
+	req := ChatCompletionRequest{
+		Model: "m",
+		Tools: []Tool{{
+			Type:       "openrouter:web_search",
+			Parameters: map[string]any{"max_uses": 3},
+		}},
+		Reasoning: &ReasoningConfig{Enabled: true},
+	}
+	out, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), `"function"`) {
+		t.Fatalf("function should be omitted: %s", out)
+	}
+	if !strings.Contains(string(out), `"type":"openrouter:web_search"`) || !strings.Contains(string(out), `"enabled":true`) {
+		t.Fatalf("%s", out)
+	}
+}

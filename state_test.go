@@ -38,6 +38,9 @@ func TestLoadSaveStateRoundTrip(t *testing.T) {
 	if th.Msgs[0].Content != "hello" || th.Msgs[1].Role != "assistant" || len(th.Msgs[1].ToolCalls) != 1 {
 		t.Fatalf("msgs: %+v", th.Msgs)
 	}
+	if th.Msgs[0].ReplyToID != 0 || th.Msgs[0].ReplyToText != "" {
+		t.Fatal("reply fields should stay empty")
+	}
 	if th.Msgs[2].ToolCallID != "c1" || th.Msgs[3].Content != "done" {
 		t.Fatalf("tail: %+v", th.Msgs)
 	}

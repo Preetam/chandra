@@ -83,13 +83,19 @@ type fakeBot struct {
 	texts   []string
 	docs    []string
 	photos  []string
+	replies []int
 	payload []byte
 	fileID  string
 }
 
 func (f *fakeBot) SendMessage(chatID int64, text string) error {
+	return f.SendReply(chatID, text, 0)
+}
+
+func (f *fakeBot) SendReply(chatID int64, text string, replyTo int) error {
 	f.mu.Lock()
 	f.texts = append(f.texts, text)
+	f.replies = append(f.replies, replyTo)
 	f.mu.Unlock()
 	return nil
 }
@@ -953,7 +959,7 @@ func TestWrapUserMessageEscapes(t *testing.T) {
 	if !strings.Contains(out, `sender="a&quot;b"`) || !strings.Contains(out, "1 &lt; 2") || !strings.HasSuffix(out, "</message>") {
 		t.Fatal(out)
 	}
-	if strings.Contains(out, "<caption>") || strings.Contains(out, "<attachment") {
+	if strings.Contains(out, "<caption>") || strings.Contains(out, "<attachment") || strings.Contains(out, "<reply_to") {
 		t.Fatal(out)
 	}
 }
@@ -1268,5 +1274,194 @@ func TestPDFIsAttachedOnlyOnTheCurrentTurn(t *testing.T) {
 	fresh := msgsToOpenRouter(msgs, root, 0, 0)
 	if len(fresh[0].Files) != 1 || !strings.HasPrefix(fresh[0].Files[0].DataURL, "data:application/pdf;base64,") {
 		t.Fatalf("current PDF missing: %+v", fresh[0].Files)
+	}
+}
+
+func TestRequestEnablesReasoningAndWebTools(t *testing.T) {
+	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+		return textResp("ok"), nil
+	}}
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what time does it open"}}}
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, &Registry{}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "ok" {
+		t.Fatalf("reply %q", reply)
+	}
+	req := llm.reqs[0]
+	if req.Reasoning == nil || !req.Reasoning.Enabled {
+		t.Fatal("reasoning was not enabled")
+	}
+	if req.MaxToolCalls == nil || *req.MaxToolCalls != 5 {
+		t.Fatalf("tool budget %+v", req.MaxToolCalls)
+	}
+	var search, fetch bool
+	for _, tool := range req.Tools {
+		switch tool.Type {
+		case "openrouter:web_search":
+			search = true
+			if tool.Parameters["max_uses"] != 3 || tool.Parameters["max_results"] != 5 {
+				t.Fatalf("search parameters %+v", tool.Parameters)
+			}
+		case "openrouter:web_fetch":
+			fetch = true
+			if tool.Parameters["max_uses"] != 2 {
+				t.Fatalf("fetch parameters %+v", tool.Parameters)
+			}
+		}
+	}
+	if !search || !fetch {
+		t.Fatalf("server tools missing: %+v", req.Tools)
+	}
+}
+
+func TestReasoningIsPassedThroughAToolRoundAndNotSaved(t *testing.T) {
+	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+		for _, m := range req.Messages {
+			if m.Role != "tool" {
+				continue
+			}
+			var saw bool
+			for _, am := range req.Messages {
+				if am.Role == "assistant" && am.Reasoning == "keep this thought" && string(am.ReasoningDetails) == `[{"type":"reasoning.text"}]` {
+					saw = true
+				}
+			}
+			if !saw {
+				return nil, fmt.Errorf("reasoning was not sent back with the tool result")
+			}
+			return textResp("done"), nil
+		}
+		resp := toolResp("call_1", "echo", `{}`)
+		resp.Choices[0].Message.Reasoning = "keep this thought"
+		resp.Choices[0].Message.ReasoningDetails = json.RawMessage(`[{"type":"reasoning.text"}]`)
+		return resp, nil
+	}}
+	reg := &Registry{}
+	if err := reg.Register(Tool{
+		Name: "echo", Parameters: optionalProps(),
+		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+			return "hi", nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "done" {
+		t.Fatalf("reply %q", reply)
+	}
+	raw, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "keep this thought") || strings.Contains(string(raw), "reasoning") {
+		t.Fatalf("reasoning was stored: %s", raw)
+	}
+}
+
+func TestServerToolCallIsNotRunLocally(t *testing.T) {
+	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+		resp := toolResp("call_web", "openrouter:web_search", `{"query":"hours"}`)
+		resp.Choices[0].Message.Content = "It opens at 9."
+		resp.Choices[0].Message.ToolCalls[0].Type = "openrouter:web_search"
+		return resp, nil
+	}}
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "hours?"}}}, InboundEnvelope{Timestamp: time.Now()}, &Registry{}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "It opens at 9." {
+		t.Fatalf("reply %q", reply)
+	}
+	if llm.count() != 1 {
+		t.Fatalf("server tool was sent back to the model, rounds %d", llm.count())
+	}
+}
+
+func TestReplyIsQuotedInTheSameThread(t *testing.T) {
+	var saw string
+	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, "<reply_to") {
+				saw = m.Content
+			}
+		}
+		return textResp("Five works."), nil
+	}}
+	app, bot := newTestApp(t, testLayout(t), 7, nil, llm)
+	u := userUpdate(10, 7, "Can we leave at five?")
+	u.Message.ReplyToMessage = &Message{
+		MessageID: 3,
+		Text:      "Flight leaves at 7:10.",
+		From:      &User{ID: 8, Username: "alex"},
+	}
+	app.acceptUpdate(u)
+	waitText(t, bot, "Five works.")
+	if !strings.Contains(saw, `<reply_to message_id="3" sender="alex">Flight leaves at 7:10.</reply_to>`) {
+		t.Fatal(saw)
+	}
+	if !strings.Contains(saw, "Can we leave at five?") {
+		t.Fatal(saw)
+	}
+	bot.mu.Lock()
+	defer bot.mu.Unlock()
+	if len(bot.replies) != 1 || bot.replies[0] != 10 {
+		t.Fatalf("replies %v", bot.replies)
+	}
+}
+
+func TestReplyQuoteIsEscapedAndCapped(t *testing.T) {
+	parent := strings.Repeat("a", replyQuoteRunes+20) + " <tag>"
+	msg := userMessage(&Message{
+		MessageID: 4,
+		Text:      "ok",
+		Date:      time.Now().Unix(),
+		Chat:      Chat{ID: 7},
+		From:      &User{Username: "preetam"},
+		ReplyToMessage: &Message{
+			MessageID: 2,
+			Text:      `say "hi" ` + parent,
+			From:      &User{Username: `a"b`},
+		},
+	}, "ok", savedFile{})
+	if msg.ReplyToID != 2 || msg.ReplyToSender != `a"b` {
+		t.Fatalf("%+v", msg)
+	}
+	if strings.Contains(msg.ReplyToText, "<tag>") || !strings.HasSuffix(msg.ReplyToText, "…") {
+		t.Fatalf("quote %q", msg.ReplyToText)
+	}
+	out := wrapUserMessage(msg, "")
+	if !strings.Contains(out, `sender="a&quot;b"`) || strings.Contains(out, "<tag>") {
+		t.Fatal(out)
+	}
+}
+
+func TestSendReplyFallsBackWhenTargetIsGone(t *testing.T) {
+	var sawReply []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		_, replied := body["reply_parameters"]
+		sawReply = append(sawReply, replied)
+		if replied {
+			fmt.Fprint(w, `{"ok":false,"description":"Bad Request: message to be replied not found"}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	t.Cleanup(srv.Close)
+	bot := &TelegramBot{Token: "token", BaseURL: srv.URL}
+	if err := bot.SendReply(1, "Five works.", 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(sawReply) != 2 || !sawReply[0] || sawReply[1] {
+		t.Fatalf("reply attempts %v", sawReply)
 	}
 }

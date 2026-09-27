@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/Preetam/chandra/openrouter"
@@ -42,6 +43,10 @@ type Msg struct {
 	ChatID     int64                 `json:"chat_id,omitempty"`
 	MessageID  int                   `json:"message_id,omitempty"`
 	Time       string                `json:"time,omitempty"`
+	// Reply fields are set only when the Telegram message replies to an earlier one.
+	ReplyToID     int    `json:"reply_to_id,omitempty"`
+	ReplyToSender string `json:"reply_to_sender,omitempty"`
+	ReplyToText   string `json:"reply_to_text,omitempty"`
 	// ImageRel is an inbox path for a JPEG, PNG, or GIF. Bytes are attached only while the message is recent.
 	ImageRel string `json:"image_rel,omitempty"`
 	// AttachRel is the inbox path of a file on this message.
@@ -50,6 +55,9 @@ type Msg struct {
 	AttachMIME string `json:"attach_mime,omitempty"`
 	AttachName string `json:"attach_name,omitempty"`
 	AttachSize int64  `json:"attach_size,omitempty"`
+	// Reasoning is kept only for the next model request in this turn. It is not saved.
+	Reasoning        string          `json:"-"`
+	ReasoningDetails json.RawMessage `json:"-"`
 }
 
 func (s *State) getOrInitThread(chatID string) ChatThread {

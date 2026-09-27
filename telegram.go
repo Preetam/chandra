@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -122,11 +124,58 @@ func (b *TelegramBot) GetUpdates(ctx context.Context, offset int64) ([]Update, e
 
 func (b *TelegramBot) SendMessage(chatID int64, text string) error {
 	for _, part := range splitTelegramText(text, telegramSplitLen) {
-		if err := b.postJSON("sendMessage", map[string]any{"chat_id": chatID, "text": part}); err != nil {
+		formatted := telegramHTML(part)
+		body := map[string]any{"chat_id": chatID, "text": part}
+		if formatted != part && len(formatted) <= telegramMaxMessageLen {
+			body["text"] = formatted
+			body["parse_mode"] = "HTML"
+		}
+		err := b.postJSON("sendMessage", body)
+		if err != nil && body["parse_mode"] != nil && telegramParseFailed(err) {
+			err = b.postJSON("sendMessage", map[string]any{"chat_id": chatID, "text": part})
+		}
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+var (
+	reTelegramHeading = regexp.MustCompile(`^#{1,6}\s+(.+)$`)
+	reTelegramBold2   = regexp.MustCompile(`\*\*([^*\n]+?)\*\*`)
+	reTelegramBold    = regexp.MustCompile(`(^|[^\pL\pN*])\*([^*\n]+?)\*`)
+	reTelegramItalic  = regexp.MustCompile(`(^|[^\pL\pN_])_([^_\n]+?)_`)
+)
+
+// telegramHTML turns a small bit of the model's markup into Telegram HTML.
+// Headings become a bold line. *bold*, **bold**, and _italic_ render. Everything else stays text.
+func telegramHTML(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		heading := false
+		if m := reTelegramHeading.FindStringSubmatch(line); m != nil {
+			line = m[1]
+			heading = true
+		}
+		line = html.EscapeString(line)
+		line = reTelegramBold2.ReplaceAllString(line, `<b>$1</b>`)
+		line = reTelegramBold.ReplaceAllString(line, `$1<b>$2</b>`)
+		line = reTelegramItalic.ReplaceAllString(line, `$1<i>$2</i>`)
+		if heading && !strings.Contains(line, "<b>") {
+			line = "<b>" + line + "</b>"
+		}
+		lines[i] = line
+	}
+	return strings.Join(lines, "\n")
+}
+
+func telegramParseFailed(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "can't parse") || strings.Contains(msg, "parse entities")
 }
 
 func (b *TelegramBot) SendPhoto(chatID int64, path string) error {

@@ -60,7 +60,7 @@ func (r *Registry) Definitions() []openrouter.Tool {
 	for _, t := range r.tools {
 		out = append(out, openrouter.Tool{
 			Type: "function",
-			Function: openrouter.ToolFunction{
+			Function: &openrouter.ToolFunction{
 				Name:        t.Name,
 				Description: t.Description,
 				Parameters:  t.Parameters,
@@ -68,6 +68,47 @@ func (r *Registry) Definitions() []openrouter.Tool {
 		})
 	}
 	return out
+}
+
+// serverTools are executed by OpenRouter inside the chat request.
+// Search is capped so one turn cannot keep looking. Fetch is capped the same way,
+// and a page is cut off before it fills the transcript.
+func serverTools() []openrouter.Tool {
+	return []openrouter.Tool{
+		{
+			Type: "openrouter:web_search",
+			Parameters: map[string]any{
+				"max_uses":    3,
+				"max_results": 5,
+			},
+		},
+		{
+			Type: "openrouter:web_fetch",
+			Parameters: map[string]any{
+				"max_uses":           2,
+				"max_content_tokens": 8000,
+			},
+		},
+	}
+}
+
+func serverToolBudget() *int {
+	n := 5
+	return &n
+}
+
+func localToolCalls(calls []openrouter.ToolCall) []openrouter.ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	local := make([]openrouter.ToolCall, 0, len(calls))
+	for _, tc := range calls {
+		if strings.HasPrefix(tc.Type, "openrouter:") || strings.HasPrefix(tc.Function.Name, "openrouter:") {
+			continue
+		}
+		local = append(local, tc)
+	}
+	return local
 }
 
 // Call runs a registered tool once. It does not retry. Confirmation is

@@ -28,6 +28,7 @@ const (
 // messenger is how a turn talks to Telegram. Tests substitute a fake.
 type messenger interface {
 	SendMessage(chatID int64, text string) error
+	SendReply(chatID int64, text string, replyTo int) error
 	SendChatAction(chatID int64, action string) error
 	SendPhoto(chatID int64, path string) error
 	SendDocument(chatID int64, path string) error
@@ -56,14 +57,15 @@ type Update struct {
 }
 
 type Message struct {
-	MessageID int         `json:"message_id"`
-	Chat      Chat        `json:"chat"`
-	From      *User       `json:"from,omitempty"`
-	Date      int64       `json:"date"`
-	Text      string      `json:"text"`
-	Caption   string      `json:"caption,omitempty"`
-	Photo     []PhotoSize `json:"photo,omitempty"`
-	Document  *Document   `json:"document,omitempty"`
+	MessageID      int         `json:"message_id"`
+	Chat           Chat        `json:"chat"`
+	From           *User       `json:"from,omitempty"`
+	Date           int64       `json:"date"`
+	Text           string      `json:"text"`
+	Caption        string      `json:"caption,omitempty"`
+	Photo          []PhotoSize `json:"photo,omitempty"`
+	Document       *Document   `json:"document,omitempty"`
+	ReplyToMessage *Message    `json:"reply_to_message,omitempty"`
 }
 
 type PhotoSize struct {
@@ -123,22 +125,56 @@ func (b *TelegramBot) GetUpdates(ctx context.Context, offset int64) ([]Update, e
 }
 
 func (b *TelegramBot) SendMessage(chatID int64, text string) error {
-	for _, part := range splitTelegramText(text, telegramSplitLen) {
-		formatted := telegramHTML(part)
-		body := map[string]any{"chat_id": chatID, "text": part}
-		if formatted != part && len(formatted) <= telegramMaxMessageLen {
-			body["text"] = formatted
-			body["parse_mode"] = "HTML"
+	return b.sendText(chatID, text, 0)
+}
+
+// SendReply quotes an earlier message in the same chat. A missing target is sent as a normal message.
+func (b *TelegramBot) SendReply(chatID int64, text string, replyTo int) error {
+	return b.sendText(chatID, text, replyTo)
+}
+
+func (b *TelegramBot) sendText(chatID int64, text string, replyTo int) error {
+	parts := splitTelegramText(text, telegramSplitLen)
+	for i, part := range parts {
+		target := 0
+		if i == 0 {
+			target = replyTo
 		}
-		err := b.postJSON("sendMessage", body)
-		if err != nil && body["parse_mode"] != nil && telegramParseFailed(err) {
-			err = b.postJSON("sendMessage", map[string]any{"chat_id": chatID, "text": part})
-		}
-		if err != nil {
+		if err := b.sendTextPart(chatID, part, target); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (b *TelegramBot) sendTextPart(chatID int64, part string, replyTo int) error {
+	formatted := telegramHTML(part)
+	body := map[string]any{"chat_id": chatID, "text": part}
+	if formatted != part && len(formatted) <= telegramMaxMessageLen {
+		body["text"] = formatted
+		body["parse_mode"] = "HTML"
+	}
+	addReply(body, replyTo)
+	err := b.postJSON("sendMessage", body)
+	if err != nil && body["parse_mode"] != nil && telegramParseFailed(err) {
+		plain := map[string]any{"chat_id": chatID, "text": part}
+		addReply(plain, replyTo)
+		err = b.postJSON("sendMessage", plain)
+	}
+	if err != nil && replyTo != 0 && telegramReplyFailed(err) {
+		return b.sendTextPart(chatID, part, 0)
+	}
+	return err
+}
+
+func addReply(body map[string]any, replyTo int) {
+	if replyTo == 0 {
+		return
+	}
+	body["reply_parameters"] = map[string]any{
+		"message_id":                  replyTo,
+		"allow_sending_without_reply": true,
+	}
 }
 
 var (
@@ -176,6 +212,14 @@ func telegramParseFailed(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "can't parse") || strings.Contains(msg, "parse entities")
+}
+
+func telegramReplyFailed(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") && strings.Contains(msg, "repl")
 }
 
 func (b *TelegramBot) SendPhoto(chatID int64, path string) error {

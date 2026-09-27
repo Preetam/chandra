@@ -9,25 +9,34 @@ import (
 // ChatCompletionRequest is the body for POST /chat/completions.
 // See: https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request
 type ChatCompletionRequest struct {
-	Model       string    `json:"model"`
-	Messages    []Message `json:"messages"`
-	Tools       []Tool    `json:"tools,omitempty"`
-	ToolChoice  any       `json:"tool_choice,omitempty"` // "auto", "none", or object
-	Temperature *float64  `json:"temperature,omitempty"`
-	MaxTokens   *int      `json:"max_tokens,omitempty"`
-	Stream      bool      `json:"stream,omitempty"`
+	Model        string           `json:"model"`
+	Messages     []Message        `json:"messages"`
+	Tools        []Tool           `json:"tools,omitempty"`
+	ToolChoice   any              `json:"tool_choice,omitempty"` // "auto", "none", or object
+	Temperature  *float64         `json:"temperature,omitempty"`
+	MaxTokens    *int             `json:"max_tokens,omitempty"`
+	MaxToolCalls *int             `json:"max_tool_calls,omitempty"`
+	Stream       bool             `json:"stream,omitempty"`
+	Reasoning    *ReasoningConfig `json:"reasoning,omitempty"`
+}
+
+// ReasoningConfig turns on a model's thinking pass. The thoughts are not shown to the user.
+type ReasoningConfig struct {
+	Enabled bool `json:"enabled"`
 }
 
 // Message is one chat message (system, user, assistant, or tool).
 // Content is text. Images, when set, are sent with that text as a content array.
 type Message struct {
-	Role       string       `json:"role"`
-	Content    string       `json:"content,omitempty"`
-	Images     []ImageInput `json:"-"`
-	Files      []FileInput  `json:"-"`
-	Name       string       `json:"name,omitempty"`
-	ToolCalls  []ToolCall   `json:"tool_calls,omitempty"`
-	ToolCallID string       `json:"tool_call_id,omitempty"`
+	Role             string          `json:"role"`
+	Content          string          `json:"content,omitempty"`
+	Images           []ImageInput    `json:"-"`
+	Files            []FileInput     `json:"-"`
+	Name             string          `json:"name,omitempty"`
+	ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	Reasoning        string          `json:"reasoning,omitempty"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
 }
 
 // ImageInput is one image attached to a message. URL is an https URL or a data URL.
@@ -60,16 +69,20 @@ type filePart struct {
 // MarshalJSON sends Content as a string, or as text plus image parts when Images is set.
 func (m Message) MarshalJSON() ([]byte, error) {
 	payload := struct {
-		Role       string     `json:"role"`
-		Content    any        `json:"content,omitempty"`
-		Name       string     `json:"name,omitempty"`
-		ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-		ToolCallID string     `json:"tool_call_id,omitempty"`
+		Role             string          `json:"role"`
+		Content          any             `json:"content,omitempty"`
+		Name             string          `json:"name,omitempty"`
+		ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
+		ToolCallID       string          `json:"tool_call_id,omitempty"`
+		Reasoning        string          `json:"reasoning,omitempty"`
+		ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
 	}{
-		Role:       m.Role,
-		Name:       m.Name,
-		ToolCalls:  m.ToolCalls,
-		ToolCallID: m.ToolCallID,
+		Role:             m.Role,
+		Name:             m.Name,
+		ToolCalls:        m.ToolCalls,
+		ToolCallID:       m.ToolCallID,
+		Reasoning:        m.Reasoning,
+		ReasoningDetails: reasoningDetailsOrNil(m.ReasoningDetails),
 	}
 	if len(m.Images) > 0 || len(m.Files) > 0 {
 		parts := make([]contentPart, 0, 1+len(m.Images)+len(m.Files))
@@ -89,14 +102,23 @@ func (m Message) MarshalJSON() ([]byte, error) {
 	return json.Marshal(payload)
 }
 
+func reasoningDetailsOrNil(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	return raw
+}
+
 // UnmarshalJSON accepts content as a string, null, or a list of text and image parts.
 func (m *Message) UnmarshalJSON(b []byte) error {
 	var wire struct {
-		Role       string          `json:"role"`
-		Content    json.RawMessage `json:"content"`
-		Name       string          `json:"name"`
-		ToolCalls  []ToolCall      `json:"tool_calls"`
-		ToolCallID string          `json:"tool_call_id"`
+		Role             string          `json:"role"`
+		Content          json.RawMessage `json:"content"`
+		Name             string          `json:"name"`
+		ToolCalls        []ToolCall      `json:"tool_calls"`
+		ToolCallID       string          `json:"tool_call_id"`
+		Reasoning        string          `json:"reasoning"`
+		ReasoningDetails json.RawMessage `json:"reasoning_details"`
 	}
 	if err := json.Unmarshal(b, &wire); err != nil {
 		return err
@@ -105,6 +127,8 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 	m.Name = wire.Name
 	m.ToolCalls = wire.ToolCalls
 	m.ToolCallID = wire.ToolCallID
+	m.Reasoning = wire.Reasoning
+	m.ReasoningDetails = reasoningDetailsOrNil(wire.ReasoningDetails)
 	m.Content = ""
 	m.Images = nil
 	m.Files = nil
@@ -151,10 +175,11 @@ type ToolCall struct {
 	Function FunctionCall `json:"function"`
 }
 
-// Tool is a function the model may call.
+// Tool is a function the model may call, or an OpenRouter server tool such as web search.
 type Tool struct {
-	Type     string       `json:"type"` // "function"
-	Function ToolFunction `json:"function"`
+	Type       string         `json:"type"`
+	Function   *ToolFunction  `json:"function,omitempty"`
+	Parameters map[string]any `json:"parameters,omitempty"`
 }
 
 // ToolFunction describes a single callable function.

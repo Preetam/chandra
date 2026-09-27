@@ -149,7 +149,12 @@ func msgsToOpenRouter(msgs []Msg, imageRoot string, keepFrom, pdfFrom int) []ope
 		if m.Role == "user" {
 			content = wrapUserMessage(m, imageRoot)
 		}
-		om := openrouter.Message{Role: m.Role, Content: content}
+		om := openrouter.Message{
+			Role:             m.Role,
+			Content:          content,
+			Reasoning:        m.Reasoning,
+			ReasoningDetails: m.ReasoningDetails,
+		}
 		if imageRoot != "" {
 			attachViewable(&om, m, imageRoot, i >= keepFrom, i >= pdfFrom)
 		}
@@ -356,6 +361,16 @@ func wrapUserMessage(m Msg, root string) string {
 	}
 	writeAttr(&b, "time", m.Time)
 	b.WriteString(">")
+	if m.ReplyToID != 0 {
+		b.WriteString("\n<reply_to")
+		writeAttr(&b, "message_id", strconv.Itoa(m.ReplyToID))
+		writeAttr(&b, "sender", m.ReplyToSender)
+		b.WriteString(">")
+		if m.ReplyToText != "" {
+			b.WriteString(xmlEscape(m.ReplyToText))
+		}
+		b.WriteString("</reply_to>")
+	}
 
 	caption := m.Content
 	rel := m.AttachRel
@@ -418,6 +433,7 @@ Do not invent tool results. If a tool returns an error, say so.
 
 People:
 Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. The last <message> is the one to answer.
+A Telegram reply has a <reply_to message_id sender> element quoting the earlier message. Use it to see which line this one answers, including a reply to you. A message without it is not answering a specific line.
 A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> element. Its caption is in <caption>.
 
 Standing instructions:
@@ -430,6 +446,9 @@ Files:
 - read_file reads a path under the data directory. Text comes back as text and may be truncated. A JPEG, PNG, GIF, or PDF is attached to that tool result. Call it again to see an older image or a PDF. Other files are not readable.
 - send_file queues a file under the data directory for Telegram. path is relative. kind is document or photo.
 
+Web:
+You can search the web and open a page. Use that for current facts such as hours, prices, news, and whether something is open. Name the page you used. Do not invent current facts.
+
 If a tool result says confirmation is required, ask the user to reply /confirm. Do not claim the action already happened.
 The user can send /cancel to stop the current task and /reset to clear this chat.`,
 		nowTZ.Format("2006-01-02 15:04 MST"), timezone)
@@ -439,6 +458,7 @@ The user can send /cancel to stop the current task and /reset to clear this chat
 
 Reply format:
 These replies are read on a phone. Use short paragraphs.
+Think the question through, then send only the short reply.
 *Bold* and _italic_ render. Use them for a few words, not whole sentences. Do not use headings, tables, or nested outlines.
 A list is a few short lines. An older note that says not to use bold was about raw Markdown, which does not render here.`
 	if thread.Summary != "" {
@@ -448,7 +468,7 @@ A list is a few short lines. An older note that says not to use bold was about r
 }
 
 func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry, always, imageRoot string) ([]Msg, string, *PendingTool, error) {
-	tools := reg.Definitions()
+	tools := append(reg.Definitions(), serverTools()...)
 	nowTZ := time.Now().In(loadTimezone())
 	sysContent := buildSystemPrompt(nowTZ, thread, always)
 
@@ -478,30 +498,33 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 			msgsToOpenRouter(history, imageRoot, keepFrom, len(thread.Msgs))...)
 
 		resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
-			Model:      model,
-			Messages:   msgs,
-			Tools:      tools,
-			ToolChoice: "auto",
+			Model:        model,
+			Messages:     msgs,
+			Tools:        tools,
+			ToolChoice:   "auto",
+			MaxToolCalls: serverToolBudget(),
+			Reasoning:    &openrouter.ReasoningConfig{Enabled: true},
 		})
 		if err != nil {
 			return turnMsgs, "", pending, err
 		}
 
 		choice := resp.Choices[0]
-		if len(choice.Message.ToolCalls) == 0 {
+		calls := localToolCalls(normalizeToolCalls(choice.Message.ToolCalls))
+		if len(calls) == 0 {
 			reply := strings.TrimSpace(choice.Message.Content)
 			slog.Info("llm message",
 				"role", "assistant",
 				"round", round,
 				"model", model,
 				"content_len", len(reply),
+				"reasoning_len", len(choice.Message.Reasoning),
 				"finish_reason", choice.FinishReason,
 			)
 			turnMsgs = append(turnMsgs, Msg{Role: "assistant", Content: choice.Message.Content})
 			return turnMsgs, reply, pending, nil
 		}
 
-		calls := normalizeToolCalls(choice.Message.ToolCalls)
 		for i := range calls {
 			if calls[i].ID == "" {
 				calls[i].ID = fmt.Sprintf("call_missing_%d_%d", round, i)
@@ -514,9 +537,11 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 			"tool_call_count", len(calls),
 		)
 		turnMsgs = append(turnMsgs, Msg{
-			Role:      "assistant",
-			Content:   choice.Message.Content,
-			ToolCalls: calls,
+			Role:             "assistant",
+			Content:          choice.Message.Content,
+			ToolCalls:        calls,
+			Reasoning:        choice.Message.Reasoning,
+			ReasoningDetails: choice.Message.ReasoningDetails,
 		})
 		stopped := false
 		for _, tc := range calls {

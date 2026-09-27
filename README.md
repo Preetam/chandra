@@ -7,14 +7,14 @@ Personal Telegram assistant. One Go binary. It keeps a conversation per chat and
 - Chats with you on Telegram, with follow-up context saved in `state.json`. Each user message is sent to the model as `<message sender="..." sender_id="...">`
 - Loads `ALWAYS.md` on every turn. `read_always` and `write_always` read and replace that file
 - Calls registered Go tools, then answers from their results
-- Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back
+- Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back. A recent JPEG, PNG, or GIF is shown to the model; after a few more messages only the saved path remains
 - Answers only the user ids in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.
 
 `/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation.
 
 The built-in tool is `send_file` (a path relative to the data directory). Add another capability by registering a tool; nothing else in the bot has to change.
 
-Older `ALWAYS.md` and `memories/` files may still be in the data directory. The process does not read or delete them.
+Older `memories/` files may still be in the data directory. The process does not read or delete them.
 
 ## Setup
 

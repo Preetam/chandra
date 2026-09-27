@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -281,18 +282,21 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 		return
 	}
 
-	text, err := a.userText(ctx, u.Message)
+	text, imageRel, err := a.userText(ctx, u.Message)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		switch {
+		case errors.Is(err, context.Canceled):
 			_ = a.bot.SendMessage(chatID, "Cancelled.")
-			return
-		}
-		if err.Error() == "file is too large" {
+		case errors.Is(err, errImageTooLarge):
+			_ = a.bot.SendMessage(chatID, "That image is too large. Send it as a photo instead of a file.")
+		case errors.Is(err, errPhotoTooLarge):
+			_ = a.bot.SendMessage(chatID, "That photo is too large for me to view.")
+		case err.Error() == "file is too large":
 			_ = a.bot.SendMessage(chatID, "That file is too large.")
-			return
+		default:
+			slog.Error("save attachment", "err", err.Error())
+			_ = a.bot.SendMessage(chatID, "I couldn't save that file.")
 		}
-		slog.Error("save attachment", "err", err.Error())
-		_ = a.bot.SendMessage(chatID, "I couldn't save that file.")
 		return
 	}
 	if strings.TrimSpace(text) == "" || !a.stillCurrent(chatKey, gen) {
@@ -306,7 +310,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	thread := a.state.getOrInitThread(chatKey)
 	thread.Pending = nil
-	thread.Msgs = append(thread.Msgs, userMessage(u.Message, text))
+	thread.Msgs = append(thread.Msgs, userMessage(u.Message, text, imageRel))
 	if len(thread.Msgs) > maxTranscriptMsgs {
 		thread.Msgs = thread.Msgs[len(thread.Msgs)-maxTranscriptMsgs:]
 	}
@@ -342,7 +346,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	sink := &FileSink{}
 	turnCtx = WithFileSink(turnCtx, sink)
-	turnMsgs, reply, pending, err := chatWithTools(turnCtx, a.llm, a.model, snapshot, env, a.registry, loadAlways(a.layout.AlwaysMD))
+	turnMsgs, reply, pending, err := chatWithTools(turnCtx, a.llm, a.model, snapshot, env, a.registry, loadAlways(a.layout.AlwaysMD), a.layout.Root)
 	// A turn that did not finish must not leave a confirmable action behind.
 	if err != nil || ctx.Err() != nil {
 		pending = nil
@@ -391,7 +395,7 @@ func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update)
 	thread := a.state.getOrInitThread(chatKey)
 	pending := thread.Pending
 	thread.Pending = nil
-	thread.Msgs = append(thread.Msgs, userMessage(u.Message, strings.TrimSpace(messageText(u.Message))))
+	thread.Msgs = append(thread.Msgs, userMessage(u.Message, strings.TrimSpace(messageText(u.Message)), ""))
 	a.state.Threads[chatKey] = thread
 	if err := saveState(a.layout.State, a.state); err != nil {
 		thread.Pending = pending
@@ -477,7 +481,7 @@ func (a *app) deliver(ctx context.Context, chatID int64, text string, files []Ou
 	}
 }
 
-func userMessage(m *Message, text string) Msg {
+func userMessage(m *Message, text, imageRel string) Msg {
 	msg := Msg{
 		Role:      "user",
 		Content:   text,
@@ -485,6 +489,7 @@ func userMessage(m *Message, text string) Msg {
 		ChatID:    m.Chat.ID,
 		MessageID: m.MessageID,
 		Time:      time.Unix(m.Date, 0).UTC().Format(time.RFC3339),
+		ImageRel:  imageRel,
 	}
 	if m.From != nil {
 		msg.SenderID = m.From.ID
@@ -511,6 +516,7 @@ type inboundFile struct {
 	FileID string
 	Name   string
 	Size   int64
+	TooBig bool
 }
 
 func attachmentOf(m *Message) (inboundFile, bool) {
@@ -524,39 +530,68 @@ func attachmentOf(m *Message) (inboundFile, bool) {
 		}
 		return inboundFile{FileID: m.Document.FileID, Name: name, Size: m.Document.FileSize}, true
 	}
-	if n := len(m.Photo); n > 0 {
-		p := m.Photo[n-1]
-		if p.FileID == "" {
-			return inboundFile{}, false
+	if len(m.Photo) > 0 {
+		p, ok := pickPhoto(m.Photo)
+		if ok {
+			return inboundFile{FileID: p.FileID, Name: "photo.jpg", Size: p.FileSize}, true
 		}
-		return inboundFile{FileID: p.FileID, Name: "photo.jpg", Size: p.FileSize}, true
+		for _, p := range m.Photo {
+			if p.FileID != "" {
+				return inboundFile{TooBig: true}, true
+			}
+		}
 	}
 	return inboundFile{}, false
 }
 
+var (
+	errImageTooLarge = errors.New("image is too large")
+	errPhotoTooLarge = errors.New("photo is too large")
+)
+
 // userText is the transcript line for this update. Attachments are saved under inbox/.
-func (a *app) userText(ctx context.Context, msg *Message) (string, error) {
+// The second result is an inbox-relative path when the file should be shown to the model.
+func (a *app) userText(ctx context.Context, msg *Message) (string, string, error) {
 	text := strings.TrimSpace(messageText(msg))
 	att, ok := attachmentOf(msg)
 	if !ok {
-		return text, nil
+		return text, "", nil
+	}
+	if att.TooBig {
+		return "", "", errPhotoTooLarge
 	}
 	if att.Size > maxOutboundBytes {
-		return "", fmt.Errorf("file is too large")
+		return "", "", fmt.Errorf("file is too large")
+	}
+	if msg.Document != nil && documentLooksLikeImage(msg.Document) && att.Size > maxImageBytes {
+		return "", "", errImageTooLarge
 	}
 	if err := a.layout.EnsureDirs(); err != nil {
-		return "", err
+		return "", "", err
 	}
 	name := inboundName(msg.MessageID, att.Name)
 	dest := filepath.Join(a.layout.Inbox, name)
-	if err := a.bot.DownloadFile(ctx, att.FileID, dest, maxOutboundBytes); err != nil {
-		return "", err
+	limit := int64(maxOutboundBytes)
+	if (msg.Document == nil && len(msg.Photo) > 0) || (msg.Document != nil && documentLooksLikeImage(msg.Document)) {
+		limit = maxImageBytes
+	}
+	if err := a.bot.DownloadFile(ctx, att.FileID, dest, limit); err != nil {
+		return "", "", err
 	}
 	line := "Attached file saved at inbox/" + name + "."
-	if text == "" {
-		return line, nil
+	if text != "" {
+		line = text + "\n\n" + line
 	}
-	return text + "\n\n" + line, nil
+	if _, err := visionMIME(dest); err == nil {
+		return line, "inbox/" + name, nil
+	}
+	if msg.Document != nil && documentLooksLikeImage(msg.Document) {
+		if fi, statErr := os.Stat(dest); statErr == nil && fi.Size() > maxImageBytes {
+			_ = os.Remove(dest)
+			return "", "", errImageTooLarge
+		}
+	}
+	return line, "", nil
 }
 
 func (a *app) stillCurrent(chatKey string, gen int) bool {

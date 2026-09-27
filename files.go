@@ -12,6 +12,8 @@ import (
 const (
 	maxOutboundFiles = 5
 	maxOutboundBytes = 20 << 20
+	// maxImageBytes is the largest image sent to the model. Larger image files are refused.
+	maxImageBytes = 5 << 20
 )
 
 // OutboundFile is a file the current turn will send after the text reply.

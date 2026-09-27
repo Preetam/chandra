@@ -139,8 +139,9 @@ func normalizeToolCalls(tcs []openrouter.ToolCall) []openrouter.ToolCall {
 }
 
 // msgsToOpenRouter converts stored messages. User messages are wrapped in
-// <message> so the model sees who sent each one.
-func msgsToOpenRouter(msgs []Msg) []openrouter.Message {
+// <message> so the model sees who sent each one. Image bytes are attached only
+// for messages at or after keepFrom; older images stay as the inbox path in the text.
+func msgsToOpenRouter(msgs []Msg, imageRoot string, keepFrom int) []openrouter.Message {
 	out := make([]openrouter.Message, 0, len(msgs))
 	for i, m := range msgs {
 		content := m.Content
@@ -148,6 +149,11 @@ func msgsToOpenRouter(msgs []Msg) []openrouter.Message {
 			content = wrapUserMessage(m)
 		}
 		om := openrouter.Message{Role: m.Role, Content: content}
+		if m.Role == "user" && m.ImageRel != "" && i >= keepFrom && imageRoot != "" {
+			if url, ok := imageDataURL(imageRoot, m.ImageRel); ok {
+				om.Images = []openrouter.ImageInput{{URL: url}}
+			}
+		}
 		if len(m.ToolCalls) > 0 {
 			om.ToolCalls = normalizeToolCalls(m.ToolCalls)
 		}
@@ -362,6 +368,7 @@ read_always returns the file. write_always replaces the entire file; pass the fu
 
 Files:
 - Files the user sends are saved under inbox/, and the message includes that relative path.
+- A recent JPEG, PNG, or GIF is attached to its <message>. After a few more messages, only that text remains.
 - send_file queues a file under the data directory for Telegram. path is relative. kind is document or photo.
 
 If a tool result says confirmation is required, ask the user to reply /confirm. Do not claim the action already happened.
@@ -375,7 +382,7 @@ The user can send /cancel to stop the current task and /reset to clear this chat
 	return sys
 }
 
-func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry, always string) ([]Msg, string, *PendingTool, error) {
+func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry, always, imageRoot string) ([]Msg, string, *PendingTool, error) {
 	tools := reg.Definitions()
 	nowTZ := time.Now().In(loadTimezone())
 	sysContent := buildSystemPrompt(nowTZ, thread, always)
@@ -395,8 +402,15 @@ func chatWithTools(ctx context.Context, client completer, model string, thread C
 		if err := ctx.Err(); err != nil {
 			return turnMsgs, "", pending, err
 		}
+		history := make([]Msg, 0, len(thread.Msgs)+len(turnMsgs))
+		history = append(history, thread.Msgs...)
+		history = append(history, turnMsgs...)
+		keepFrom := len(thread.Msgs) - imageAttachWindow
+		if keepFrom < 0 {
+			keepFrom = 0
+		}
 		msgs := append([]openrouter.Message{{Role: "system", Content: sysContent}},
-			append(msgsToOpenRouter(thread.Msgs), msgsToOpenRouter(turnMsgs)...)...)
+			msgsToOpenRouter(history, imageRoot, keepFrom)...)
 
 		resp, err := client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
 			Model:      model,

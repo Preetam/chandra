@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -74,10 +79,12 @@ func toolThenText(id, name, args, final string) func(*openrouter.ChatCompletionR
 }
 
 type fakeBot struct {
-	mu     sync.Mutex
-	texts  []string
-	docs   []string
-	photos []string
+	mu      sync.Mutex
+	texts   []string
+	docs    []string
+	photos  []string
+	payload []byte
+	fileID  string
 }
 
 func (f *fakeBot) SendMessage(chatID int64, text string) error {
@@ -104,7 +111,14 @@ func (f *fakeBot) SendDocument(chatID int64, path string) error {
 }
 
 func (f *fakeBot) DownloadFile(ctx context.Context, fileID, dest string, maxBytes int64) error {
-	return os.WriteFile(dest, []byte("file-bytes"), 0o600)
+	f.mu.Lock()
+	f.fileID = fileID
+	b := f.payload
+	f.mu.Unlock()
+	if len(b) == 0 {
+		b = []byte("file-bytes")
+	}
+	return os.WriteFile(dest, b, 0o600)
 }
 
 func (f *fakeBot) joined() string {
@@ -196,7 +210,7 @@ func TestToolResultKeepsCallID(t *testing.T) {
 	}
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "say hi"}}}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 1, Sender: "p", Channel: "telegram"}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "")
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +244,7 @@ func TestToolErrorIsReturnedToModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "")
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +275,7 @@ func TestInvalidToolArgsAreNotRetried(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "")
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +305,7 @@ func TestToolLoopBound(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "")
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
 	if err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("err %v", err)
 	}
@@ -307,13 +321,13 @@ func TestFollowUpKeepsContext(t *testing.T) {
 	reg := &Registry{}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 9, MessageID: 1, Sender: "p", Channel: "telegram"}
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "the color is blue"}}}
-	msgs, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "")
+	msgs, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	thread.Msgs = append(thread.Msgs, msgs...)
 	thread.Msgs = append(thread.Msgs, Msg{Role: "user", Content: "what color?"})
-	_, _, _, err = chatWithTools(context.Background(), llm, "m", thread, env, reg, "")
+	_, _, _, err = chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +354,7 @@ func TestConfirmDoesNotRunUntilCommand(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, reply, pending, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "buy tea"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "")
+	_, reply, pending, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "buy tea"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -921,7 +935,7 @@ func TestToolTimeoutReportedToModel(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "")
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -934,4 +948,154 @@ func TestToolTimeoutReportedToModel(t *testing.T) {
 		}
 	}
 	t.Fatal("model did not see the timeout")
+}
+
+func tinyJPEG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestInboundPhotoIsShownToTheModel(t *testing.T) {
+	layout := testLayout(t)
+	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+		return textResp("got the photo"), nil
+	}}
+	app, bot := newTestApp(t, layout, 7, nil, llm)
+	bot.payload = tinyJPEG(t)
+	u := userUpdate(1, 7, "what is this?")
+	u.Message.Photo = []PhotoSize{
+		{FileID: "small", FileSize: 100},
+		{FileID: "huge", FileSize: maxImageBytes + 1},
+		{FileID: "fit", FileSize: 4000},
+	}
+	app.acceptUpdate(u)
+	waitText(t, bot, "got the photo")
+
+	bot.mu.Lock()
+	gotID := bot.fileID
+	bot.mu.Unlock()
+	if gotID != "fit" {
+		t.Fatalf("downloaded %q", gotID)
+	}
+	llm.mu.Lock()
+	defer llm.mu.Unlock()
+	var user *openrouter.Message
+	for i := range llm.reqs[0].Messages {
+		if llm.reqs[0].Messages[i].Role == "user" {
+			user = &llm.reqs[0].Messages[i]
+		}
+	}
+	if user == nil || len(user.Images) != 1 || !strings.HasPrefix(user.Images[0].URL, "data:image/jpeg;base64,") {
+		t.Fatalf("image missing: %+v", user)
+	}
+	if !strings.Contains(user.Content, "what is this?") || !strings.Contains(user.Content, "inbox/1-photo.jpg") {
+		t.Fatal(user.Content)
+	}
+	raw, err := json.Marshal(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"image_url"`) {
+		t.Fatalf("request content: %s", raw)
+	}
+}
+
+func TestOversizedImageDocumentIsRefused(t *testing.T) {
+	layout := testLayout(t)
+	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+		return textResp("should not run"), nil
+	}}
+	app, bot := newTestApp(t, layout, 7, nil, llm)
+	u := userUpdate(1, 7, "")
+	u.Message.Document = &Document{FileID: "big", FileName: "scan.jpg", MimeType: "image/jpeg", FileSize: maxImageBytes + 1}
+	app.acceptUpdate(u)
+	waitText(t, bot, "Send it as a photo instead of a file.")
+	if llm.count() != 0 {
+		t.Fatalf("llm calls %d", llm.count())
+	}
+}
+
+func TestOversizedPhotoIsRefused(t *testing.T) {
+	layout := testLayout(t)
+	llm := &scriptLLM{fn: func(req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+		return textResp("should not run"), nil
+	}}
+	app, bot := newTestApp(t, layout, 7, nil, llm)
+	u := userUpdate(1, 7, "look")
+	u.Message.Photo = []PhotoSize{{FileID: "big", FileSize: maxImageBytes + 1}}
+	app.acceptUpdate(u)
+	waitText(t, bot, "That photo is too large for me to view.")
+	if llm.count() != 0 {
+		t.Fatalf("llm calls %d", llm.count())
+	}
+}
+
+func TestOldImageIsNotResent(t *testing.T) {
+	root := t.TempDir()
+	inbox := filepath.Join(root, "inbox")
+	if err := os.MkdirAll(inbox, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inbox, "1-photo.jpg"), tinyJPEG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs := make([]Msg, imageAttachWindow+1)
+	msgs[0] = Msg{Role: "user", Content: "see this", ImageRel: "inbox/1-photo.jpg"}
+	for i := 1; i < len(msgs); i++ {
+		msgs[i] = Msg{Role: "user", Content: fmt.Sprintf("later %d", i)}
+	}
+	out := msgsToOpenRouter(msgs, root, len(msgs)-imageAttachWindow)
+	if len(out[0].Images) != 0 {
+		t.Fatal("old image was attached")
+	}
+	if !strings.Contains(out[0].Content, "see this") {
+		t.Fatal(out[0].Content)
+	}
+	recent := msgsToOpenRouter(msgs[:1], root, 0)
+	if len(recent[0].Images) != 1 {
+		t.Fatal("recent image was not attached")
+	}
+}
+
+func TestImageStaysThroughToolRound(t *testing.T) {
+	layout := testLayout(t)
+	if err := os.WriteFile(filepath.Join(layout.Inbox, "1-photo.jpg"), tinyJPEG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	llm := &scriptLLM{fn: toolThenText("call_x", "echo", `{}`, "described")}
+	reg := &Registry{}
+	if err := reg.Register(Tool{
+		Name: "echo", Parameters: optionalProps(),
+		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+			return "ok", nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what is this?", ImageRel: "inbox/1-photo.jpg"}}}
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", layout.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "described" {
+		t.Fatalf("reply %q", reply)
+	}
+	if len(llm.reqs) < 2 {
+		t.Fatalf("rounds %d", len(llm.reqs))
+	}
+	var found bool
+	for _, m := range llm.reqs[1].Messages {
+		if m.Role == "user" && len(m.Images) == 1 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("image dropped during the tool round")
+	}
 }

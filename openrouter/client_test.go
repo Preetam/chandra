@@ -37,6 +37,27 @@ func TestAssistantToolCallPreservesID(t *testing.T) {
 	if !strings.Contains(string(out), `"tool_call_id"`) && !strings.Contains(string(out), `"id":"call_abc"`) {
 		t.Fatalf("id missing from %s", out)
 	}
+	if strings.Contains(string(out), `"content"`) {
+		t.Fatalf("empty content should be omitted: %s", out)
+	}
+}
+
+func TestMessageImageContentMarshalsAsParts(t *testing.T) {
+	msg := Message{Role: "user", Content: "look", Images: []ImageInput{{URL: "data:image/jpeg;base64,aaaa"}}}
+	out, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"type":"text"`) || !strings.Contains(string(out), `"type":"image_url"`) {
+		t.Fatalf("parts missing: %s", out)
+	}
+	var back Message
+	if err := json.Unmarshal(out, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Content != "look" || len(back.Images) != 1 || back.Images[0].URL != "data:image/jpeg;base64,aaaa" {
+		t.Fatalf("round trip %+v", back)
+	}
 }
 
 func TestIsRateLimitHTTP(t *testing.T) {

@@ -42,6 +42,8 @@ type Msg struct {
 	ChatID     int64                 `json:"chat_id,omitempty"`
 	MessageID  int                   `json:"message_id,omitempty"`
 	Time       string                `json:"time,omitempty"`
+	// ImageRel is an inbox path for a JPEG, PNG, or GIF. Bytes are attached only while the message is recent.
+	ImageRel string `json:"image_rel,omitempty"`
 }
 
 func (s *State) getOrInitThread(chatID string) ChatThread {

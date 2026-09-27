@@ -1,6 +1,10 @@
 package openrouter
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
 
 // ChatCompletionRequest is the body for POST /chat/completions.
 // See: https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request
@@ -15,12 +19,103 @@ type ChatCompletionRequest struct {
 }
 
 // Message is one chat message (system, user, assistant, or tool).
+// Content is text. Images, when set, are sent with that text as a content array.
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	Name       string     `json:"name,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role       string       `json:"role"`
+	Content    string       `json:"content,omitempty"`
+	Images     []ImageInput `json:"-"`
+	Name       string       `json:"name,omitempty"`
+	ToolCalls  []ToolCall   `json:"tool_calls,omitempty"`
+	ToolCallID string       `json:"tool_call_id,omitempty"`
+}
+
+// ImageInput is one image attached to a user message. URL is an https URL or a data URL.
+type ImageInput struct {
+	URL string
+}
+
+type contentPart struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *imageURL `json:"image_url,omitempty"`
+}
+
+type imageURL struct {
+	URL string `json:"url"`
+}
+
+// MarshalJSON sends Content as a string, or as text plus image parts when Images is set.
+func (m Message) MarshalJSON() ([]byte, error) {
+	payload := struct {
+		Role       string     `json:"role"`
+		Content    any        `json:"content,omitempty"`
+		Name       string     `json:"name,omitempty"`
+		ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+		ToolCallID string     `json:"tool_call_id,omitempty"`
+	}{
+		Role:       m.Role,
+		Name:       m.Name,
+		ToolCalls:  m.ToolCalls,
+		ToolCallID: m.ToolCallID,
+	}
+	if len(m.Images) > 0 {
+		parts := make([]contentPart, 0, 1+len(m.Images))
+		if m.Content != "" {
+			parts = append(parts, contentPart{Type: "text", Text: m.Content})
+		}
+		for _, img := range m.Images {
+			parts = append(parts, contentPart{Type: "image_url", ImageURL: &imageURL{URL: img.URL}})
+		}
+		payload.Content = parts
+	} else if m.Content != "" {
+		payload.Content = m.Content
+	}
+	return json.Marshal(payload)
+}
+
+// UnmarshalJSON accepts content as a string, null, or a list of text and image parts.
+func (m *Message) UnmarshalJSON(b []byte) error {
+	var wire struct {
+		Role       string          `json:"role"`
+		Content    json.RawMessage `json:"content"`
+		Name       string          `json:"name"`
+		ToolCalls  []ToolCall      `json:"tool_calls"`
+		ToolCallID string          `json:"tool_call_id"`
+	}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		return err
+	}
+	m.Role = wire.Role
+	m.Name = wire.Name
+	m.ToolCalls = wire.ToolCalls
+	m.ToolCallID = wire.ToolCallID
+	m.Content = ""
+	m.Images = nil
+	if len(wire.Content) == 0 || string(wire.Content) == "null" {
+		return nil
+	}
+	switch wire.Content[0] {
+	case '"':
+		return json.Unmarshal(wire.Content, &m.Content)
+	case '[':
+		var parts []contentPart
+		if err := json.Unmarshal(wire.Content, &parts); err != nil {
+			return err
+		}
+		var texts []string
+		for _, p := range parts {
+			if p.Type == "text" && p.Text != "" {
+				texts = append(texts, p.Text)
+			}
+			if p.Type == "image_url" && p.ImageURL != nil && p.ImageURL.URL != "" {
+				m.Images = append(m.Images, ImageInput{URL: p.ImageURL.URL})
+			}
+		}
+		m.Content = strings.Join(texts, "\n")
+		return nil
+	default:
+		return fmt.Errorf("openrouter: unsupported message content")
+	}
 }
 
 // FunctionCall is the function name + JSON arguments inside a ToolCall.

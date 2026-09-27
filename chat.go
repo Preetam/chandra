@@ -149,9 +149,11 @@ func msgsToOpenRouter(msgs []Msg, imageRoot string, keepFrom int) []openrouter.M
 			content = wrapUserMessage(m)
 		}
 		om := openrouter.Message{Role: m.Role, Content: content}
-		if m.Role == "user" && m.ImageRel != "" && i >= keepFrom && imageRoot != "" {
-			if url, ok := imageDataURL(imageRoot, m.ImageRel); ok {
-				om.Images = []openrouter.ImageInput{{URL: url}}
+		if m.Role == "user" && i >= keepFrom && imageRoot != "" {
+			if rel := imageRelOf(m); rel != "" {
+				if url, ok := imageDataURL(imageRoot, rel); ok {
+					om.Images = []openrouter.ImageInput{{URL: url}}
+				}
 			}
 		}
 		if len(m.ToolCalls) > 0 {

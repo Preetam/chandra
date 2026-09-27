@@ -97,6 +97,28 @@ func visionMIME(path string) (string, error) {
 	}
 }
 
+// imageRelOf is the inbox path to show the model. Messages saved before image
+// support still name the file in the text: "Attached file saved at inbox/1-photo.jpg."
+func imageRelOf(m Msg) string {
+	if m.ImageRel != "" {
+		return m.ImageRel
+	}
+	const marker = "Attached file saved at "
+	i := strings.LastIndex(m.Content, marker)
+	if i < 0 {
+		return ""
+	}
+	rel := m.Content[i+len(marker):]
+	if n := strings.IndexAny(rel, "\n\r"); n >= 0 {
+		rel = rel[:n]
+	}
+	rel = strings.TrimSpace(strings.TrimRight(rel, "."))
+	if !strings.HasPrefix(rel, "inbox/") || strings.Contains(rel, "..") || strings.Contains(rel, `\`) {
+		return ""
+	}
+	return rel
+}
+
 func imageDataURL(root, rel string) (string, bool) {
 	abs, err := resolveDataFile(root, rel)
 	if err != nil {

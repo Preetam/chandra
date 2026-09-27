@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"time"
@@ -50,6 +51,41 @@ func (d DataLayout) EnsureDirs() error {
 		}
 	}
 	return nil
+}
+
+func (d DataLayout) LoadState() (*State, error) {
+	return loadState(d.State)
+}
+
+func (d DataLayout) SaveState(s *State) error {
+	return saveState(d.State, s)
+}
+
+func loadState(path string) (*State, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return &State{Offset: 0, Threads: map[string]ChatThread{}}, nil
+		}
+		return nil, err
+	}
+
+	var s State
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, err
+	}
+	if s.Threads == nil {
+		s.Threads = map[string]ChatThread{}
+	}
+	return &s, nil
+}
+
+func saveState(path string, s *State) error {
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(path, data, 0600)
 }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {

@@ -24,8 +24,6 @@ const helpText = `Send a message or a file. I can answer, use tools, and send fi
 /reset clears this conversation
 /confirm runs an action that asked for confirmation`
 
-var dataMu sync.Mutex
-
 type chatRun struct {
 	cancel context.CancelFunc
 	gen    int
@@ -33,6 +31,7 @@ type chatRun struct {
 
 // app is one process: Telegram updates in, one active turn per chat, state on disk.
 type app struct {
+	mu       sync.Mutex
 	bot      messenger
 	llm      completer
 	model    string
@@ -42,11 +41,47 @@ type app struct {
 	groupID  int64
 	state    *State
 	root     context.Context
+	engine   *TurnEngine
 
 	runs   map[string]*chatRun
 	queues map[string][]Update
 	gen    map[string]int
 	wg     sync.WaitGroup
+}
+
+func newApp(bot messenger, llm completer, model string, layout DataLayout, reg *Registry, allowed map[int64]struct{}, groupID int64, state *State, root context.Context) *app {
+	return &app{
+		bot:      bot,
+		llm:      llm,
+		model:    model,
+		layout:   layout,
+		registry: reg,
+		allowed:  allowed,
+		groupID:  groupID,
+		state:    state,
+		root:     root,
+		runs:     map[string]*chatRun{},
+		queues:   map[string][]Update{},
+		gen:      map[string]int{},
+		engine: &TurnEngine{
+			Client:    llm,
+			Model:     model,
+			Registry:  reg,
+			ImageRoot: layout.Root,
+		},
+	}
+}
+
+func (a *app) offset() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state.Offset
+}
+
+func (a *app) busyCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.runs)
 }
 
 func parseUserID(s string) (int64, error) {
@@ -116,23 +151,23 @@ func commandOf(text string) string {
 // The offset is saved before any tool runs, so a retry of the same update
 // does not repeat a side effect.
 func (a *app) acceptUpdate(u Update) {
-	dataMu.Lock()
+	a.mu.Lock()
 	if u.UpdateID < a.state.Offset {
-		dataMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 	prev := a.state.Offset
 	a.state.Offset = u.UpdateID + 1
-	if err := saveState(a.layout.State, a.state); err != nil {
+	if err := a.layout.SaveState(a.state); err != nil {
 		a.state.Offset = prev
-		dataMu.Unlock()
+		a.mu.Unlock()
 		slog.Error("save state", "err", err.Error())
 		return
 	}
 
 	msg := u.Message
 	if msg == nil {
-		dataMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 	if !a.allowedMessage(msg) {
@@ -141,24 +176,32 @@ func (a *app) acceptUpdate(u Update) {
 		if msg.From != nil {
 			userID = msg.From.ID
 		}
-		dataMu.Unlock()
+		a.mu.Unlock()
 		slog.Info("rejected update", "user_id", userID, "chat_id", chatID, "chat_type", msg.Chat.Type)
 		_ = a.bot.SendMessage(chatID, "This bot is private.")
 		return
 	}
 	if strings.TrimSpace(messageText(msg)) == "" && !hasAttachment(msg) {
-		dataMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 
 	chatKey := strconv.FormatInt(msg.Chat.ID, 10)
 	switch commandOf(messageText(msg)) {
 	case "cancel":
-		a.cancelChatLocked(chatKey, msg.Chat.ID)
+		wasBusy, hadPending := a.cancelChatLocked(chatKey)
+		a.mu.Unlock()
+		if !wasBusy {
+			if hadPending {
+				_ = a.bot.SendMessage(msg.Chat.ID, "Cancelled.")
+			} else {
+				_ = a.bot.SendMessage(msg.Chat.ID, "Nothing is running.")
+			}
+		}
 		return
 	case "reset":
 		a.resetChatLocked(chatKey)
-		dataMu.Unlock()
+		a.mu.Unlock()
 		_ = a.bot.SendMessage(msg.Chat.ID, "Conversation cleared.")
 		return
 	}
@@ -166,16 +209,16 @@ func (a *app) acceptUpdate(u Update) {
 	if _, busy := a.runs[chatKey]; busy {
 		q := a.queues[chatKey]
 		if len(q) >= maxQueuedPerChat {
-			dataMu.Unlock()
+			a.mu.Unlock()
 			_ = a.bot.SendMessage(msg.Chat.ID, "Still working on an earlier message, and the queue is full. Send /cancel to stop it.")
 			return
 		}
 		a.queues[chatKey] = append(q, u)
-		dataMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 	a.launchLocked(chatKey, u)
-	dataMu.Unlock()
+	a.mu.Unlock()
 }
 
 func (a *app) allowedMessage(msg *Message) bool {
@@ -195,31 +238,22 @@ func (a *app) allowedMessage(msg *Message) bool {
 	}
 }
 
-func (a *app) cancelChatLocked(chatKey string, chatID int64) {
-	_, busy := a.runs[chatKey]
-	if busy {
-		a.runs[chatKey].cancel()
+func (a *app) cancelChatLocked(chatKey string) (wasBusy bool, hadPending bool) {
+	if run, busy := a.runs[chatKey]; busy {
+		run.cancel()
+		wasBusy = true
 	}
 	delete(a.queues, chatKey)
-	hadPending := false
 	if a.state.Threads != nil {
 		thread := a.state.Threads[chatKey]
 		if thread.Pending != nil {
 			thread.Pending = nil
 			a.state.Threads[chatKey] = thread
 			hadPending = true
-			_ = saveState(a.layout.State, a.state)
+			_ = a.layout.SaveState(a.state)
 		}
 	}
-	dataMu.Unlock()
-	if busy {
-		return
-	}
-	if hadPending {
-		_ = a.bot.SendMessage(chatID, "Cancelled.")
-		return
-	}
-	_ = a.bot.SendMessage(chatID, "Nothing is running.")
+	return wasBusy, hadPending
 }
 
 func (a *app) resetChatLocked(chatKey string) {
@@ -233,7 +267,7 @@ func (a *app) resetChatLocked(chatKey string) {
 		a.state.Threads = map[string]ChatThread{}
 	}
 	a.state.Threads[chatKey] = ChatThread{Msgs: []Msg{}}
-	_ = saveState(a.layout.State, a.state)
+	_ = a.layout.SaveState(a.state)
 }
 
 func (a *app) launchLocked(chatKey string, u Update) {
@@ -246,8 +280,8 @@ func (a *app) launchLocked(chatKey string, u Update) {
 		defer cancel()
 		a.runTurn(ctx, chatKey, gen, u)
 
-		dataMu.Lock()
-		defer dataMu.Unlock()
+		a.mu.Lock()
+		defer a.mu.Unlock()
 		if cur, ok := a.runs[chatKey]; ok && cur.gen == gen {
 			delete(a.runs, chatKey)
 		}
@@ -303,9 +337,9 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 		return
 	}
 
-	dataMu.Lock()
+	a.mu.Lock()
 	if a.gen[chatKey] != gen {
-		dataMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 	thread := a.state.getOrInitThread(chatKey)
@@ -315,14 +349,14 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 		thread.Msgs = thread.Msgs[len(thread.Msgs)-maxTranscriptMsgs:]
 	}
 	a.state.Threads[chatKey] = thread
-	if err := saveState(a.layout.State, a.state); err != nil {
-		dataMu.Unlock()
+	if err := a.layout.SaveState(a.state); err != nil {
+		a.mu.Unlock()
 		slog.Error("save state", "err", err.Error())
 		_ = a.bot.SendMessage(chatID, formatTelegramError(err))
 		return
 	}
 	snapshot := thread
-	dataMu.Unlock()
+	a.mu.Unlock()
 
 	turnCtx, turnCancel := context.WithTimeout(ctx, turnTimeout)
 	defer turnCancel()
@@ -346,22 +380,22 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	sink := &FileSink{}
 	turnCtx = WithFileSink(turnCtx, sink)
-	turnMsgs, reply, pending, err := chatWithTools(turnCtx, a.llm, a.model, snapshot, env, a.registry, loadAlways(a.layout.AlwaysMD), a.layout.Root)
+	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, loadAlways(a.layout.AlwaysMD))
 	// A turn that did not finish must not leave a confirmable action behind.
 	if err != nil || ctx.Err() != nil {
 		pending = nil
 	}
 
-	dataMu.Lock()
+	a.mu.Lock()
 	if a.gen[chatKey] != gen {
-		dataMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 	snapshot.Msgs = append(snapshot.Msgs, turnMsgs...)
 	snapshot.Pending = pending
 	a.state.Threads[chatKey] = snapshot
-	saveErr := saveState(a.layout.State, a.state)
-	dataMu.Unlock()
+	saveErr := a.layout.SaveState(a.state)
+	a.mu.Unlock()
 	if saveErr != nil {
 		slog.Error("save state", "err", saveErr.Error())
 	}
@@ -387,9 +421,9 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 
 func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update) {
 	chatID := u.Message.Chat.ID
-	dataMu.Lock()
+	a.mu.Lock()
 	if a.gen[chatKey] != gen {
-		dataMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 	thread := a.state.getOrInitThread(chatKey)
@@ -397,15 +431,15 @@ func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update)
 	thread.Pending = nil
 	thread.Msgs = append(thread.Msgs, userMessage(u.Message, strings.TrimSpace(messageText(u.Message)), savedFile{}))
 	a.state.Threads[chatKey] = thread
-	if err := saveState(a.layout.State, a.state); err != nil {
+	if err := a.layout.SaveState(a.state); err != nil {
 		thread.Pending = pending
 		a.state.Threads[chatKey] = thread
-		dataMu.Unlock()
+		a.mu.Unlock()
 		slog.Error("save state", "err", err.Error())
 		_ = a.bot.SendMessage(chatID, formatTelegramError(err))
 		return
 	}
-	dataMu.Unlock()
+	a.mu.Unlock()
 	if pending == nil {
 		if a.stillCurrent(chatKey, gen) {
 			_ = a.bot.SendMessage(chatID, "Nothing is waiting for confirmation.")
@@ -429,17 +463,17 @@ func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update)
 	}
 	out = truncateToolResultForPersist(out)
 
-	dataMu.Lock()
+	a.mu.Lock()
 	if a.gen[chatKey] != gen {
-		dataMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 	thread = a.state.getOrInitThread(chatKey)
 	thread.Msgs = append(thread.Msgs, Msg{Role: "assistant", Content: out})
 	thread.Pending = nil
 	a.state.Threads[chatKey] = thread
-	_ = saveState(a.layout.State, a.state)
-	dataMu.Unlock()
+	_ = a.layout.SaveState(a.state)
+	a.mu.Unlock()
 
 	if !a.stillCurrent(chatKey, gen) {
 		return
@@ -641,8 +675,8 @@ func (a *app) userText(ctx context.Context, msg *Message) (text string, saved sa
 }
 
 func (a *app) stillCurrent(chatKey string, gen int) bool {
-	dataMu.Lock()
-	defer dataMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return a.gen[chatKey] == gen
 }
 
@@ -657,9 +691,9 @@ func (a *app) waitShutdown() {
 	case <-time.After(shutdownWait):
 		slog.Info("shutdown timed out waiting for the active turn")
 	}
-	dataMu.Lock()
-	defer dataMu.Unlock()
-	if err := saveState(a.layout.State, a.state); err != nil {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.layout.SaveState(a.state); err != nil {
 		slog.Error("save state", "err", err.Error())
 	}
 }

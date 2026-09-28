@@ -32,7 +32,8 @@ func main() {
 	if model == "" {
 		model = defaultOpenRouterModel
 	}
-	allowed, err := parseUserIDs(os.Getenv("TELEGRAM_USER_ID"))
+	allowedRaw := os.Getenv("TELEGRAM_USER_ID")
+	allowed, err := parseUserIDs(allowedRaw)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "TELEGRAM_USER_ID: %v\n", err)
 		os.Exit(1)
@@ -64,6 +65,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "ensure ALWAYS.md: %v\n", err)
 		os.Exit(1)
 	}
+	if err := ensureHeartbeatMarkdown(layout.HeartbeatMD); err != nil {
+		fmt.Fprintf(os.Stderr, "ensure HEARTBEAT.md: %v\n", err)
+		os.Exit(1)
+	}
 
 	state, err := layout.LoadState()
 	if err != nil {
@@ -74,7 +79,9 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	a := newApp(bot, llm, model, layout, registry, allowed, groupID, state, ctx)
+	primaryUser := firstUserID(allowedRaw)
+	a := newApp(bot, llm, model, layout, registry, allowed, groupID, primaryUser, state, ctx)
+	go a.runHeartbeatLoop(ctx)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

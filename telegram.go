@@ -461,6 +461,9 @@ func runTypingLoop(ctx context.Context, bot messenger, chatID int64) {
 // A failed later part is not retried by the caller; earlier parts may already
 // have been delivered.
 func splitTelegramText(s string, max int) []string {
+	if isNoResponse(s) {
+		return nil
+	}
 	if strings.TrimSpace(s) == "" {
 		return []string{ensureTelegramReply(s)}
 	}

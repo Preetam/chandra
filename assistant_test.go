@@ -70,6 +70,10 @@ func expectToolThenText(m *mockLLM, id, name, args, final string) {
 	m.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp(id, name, args), nil).Once()
 }
 
+func expectText(m *mockLLM, text string) {
+	m.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp(text), nil).Once()
+}
+
 func requestWithRole(role string) any {
 	return mock.MatchedBy(func(req *openrouter.ChatCompletionRequest) bool {
 		for _, msg := range req.Messages {
@@ -186,10 +190,11 @@ func testLayout(t *testing.T) DataLayout {
 	t.Helper()
 	root := t.TempDir()
 	layout := DataLayout{
-		Root:     root,
-		State:    filepath.Join(root, "state.json"),
-		Inbox:    filepath.Join(root, "inbox"),
-		AlwaysMD: filepath.Join(root, "ALWAYS.md"),
+		Root:        root,
+		State:       filepath.Join(root, "state.json"),
+		Inbox:       filepath.Join(root, "inbox"),
+		AlwaysMD:    filepath.Join(root, "ALWAYS.md"),
+		HeartbeatMD: filepath.Join(root, "HEARTBEAT.md"),
 	}
 	if err := layout.EnsureDirs(); err != nil {
 		t.Fatal(err)
@@ -212,7 +217,7 @@ func newTestApp(t *testing.T, layout DataLayout, allowed int64, reg *Registry, l
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newApp(bot, llm, "test-model", layout, reg, map[int64]struct{}{allowed: {}}, 0, state, ctx), bot
+	return newApp(bot, llm, "test-model", layout, reg, map[int64]struct{}{allowed: {}}, 0, allowed, state, ctx), bot
 }
 
 func userUpdate(id, user int64, text string) Update {
@@ -1418,4 +1423,184 @@ func TestSendReplyFallsBackWhenTargetIsGone(t *testing.T) {
 	if len(sawReply) != 2 || !sawReply[0] || sawReply[1] {
 		t.Fatalf("reply attempts %v", sawReply)
 	}
+}
+
+func TestIsNoResponse(t *testing.T) {
+	require.True(t, isNoResponse(""))
+	require.True(t, isNoResponse("   "))
+	require.True(t, isNoResponse("[[no response]]"))
+	require.True(t, isNoResponse("[[No Response]]"))
+	require.True(t, isNoResponse("[[NO RESPONSE]]"))
+	require.True(t, isNoResponse("  [[no response]]  \n"))
+	require.True(t, isNoResponse("`[[no response]]`"))
+	require.True(t, isNoResponse(`"[[no response]]"`))
+	require.True(t, isNoResponse("[no response]"))
+	require.True(t, isNoResponse("[[no-response]]"))
+	require.True(t, isNoResponse("[[no response]] nothing to report"))
+	require.True(t, isNoResponse("checked items: [[no response]]"))
+
+	require.False(t, isNoResponse("Hello world"))
+	require.False(t, isNoResponse("No response needed from you, but here is an update."))
+}
+
+func TestHeartbeatHourSchedule(t *testing.T) {
+	expectedHours := map[int]bool{
+		9: true, 12: true, 15: true, 18: true,
+	}
+	for h := 0; h < 24; h++ {
+		require.Equal(t, expectedHours[h], isHeartbeatHour(h), "hour %d", h)
+	}
+}
+
+func TestHeartbeatSuppressesTelegramOnNoResponse(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, ensureHeartbeatMarkdown(layout.HeartbeatMD))
+
+	llm := newMockLLM(t)
+	expectText(llm, "[[no response]]")
+
+	app, bot := newTestApp(t, layout, 12345, nil, llm)
+
+	loc := loadTimezone()
+	ptTime := time.Date(2026, time.September, 27, 9, 0, 0, 0, loc)
+
+	app.checkHeartbeatAt(context.Background(), ptTime)
+	app.wg.Wait()
+
+	bot.AssertNotCalled(t, "SendMessage", mock.Anything, mock.Anything)
+	bot.AssertNotCalled(t, "SendReply", mock.Anything, mock.Anything, mock.Anything)
+
+	require.Equal(t, ptTime.Unix(), app.state.LastHeartbeatAt)
+
+	thread := app.state.Threads["12345"]
+	require.Empty(t, thread.Msgs)
+}
+
+func TestHeartbeatDeliversProactiveMessage(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, ensureHeartbeatMarkdown(layout.HeartbeatMD))
+
+	llm := newMockLLM(t)
+	expectText(llm, "Good morning. Reminder: 10am design sync today.")
+
+	app, bot := newTestApp(t, layout, 12345, nil, llm)
+
+	bot.On("SendMessage", int64(12345), "Good morning. Reminder: 10am design sync today.").Return(nil).Once()
+
+	loc := loadTimezone()
+	ptTime := time.Date(2026, time.September, 27, 9, 0, 0, 0, loc)
+
+	app.checkHeartbeatAt(context.Background(), ptTime)
+	app.wg.Wait()
+
+	bot.AssertExpectations(t)
+	require.Equal(t, ptTime.Unix(), app.state.LastHeartbeatAt)
+
+	thread := app.state.Threads["12345"]
+	require.Len(t, thread.Msgs, 2)
+	require.Equal(t, "user", thread.Msgs[0].Role)
+	require.Contains(t, thread.Msgs[0].Content, "[Heartbeat check-in]")
+	require.Equal(t, "assistant", thread.Msgs[1].Role)
+	require.Equal(t, "Good morning. Reminder: 10am design sync today.", thread.Msgs[1].Content)
+}
+
+func TestHeartbeatContextInjected(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, os.WriteFile(layout.AlwaysMD, []byte("Role: Chief of Staff test instructions."), 0600))
+	require.NoError(t, os.WriteFile(layout.HeartbeatMD, []byte("Check open deliverables."), 0600))
+
+	llm := newMockLLM(t)
+	expectText(llm, "[[no response]]")
+
+	app, _ := newTestApp(t, layout, 12345, nil, llm)
+
+	loc := loadTimezone()
+	ptTime := time.Date(2026, time.September, 27, 12, 0, 0, 0, loc)
+
+	app.checkHeartbeatAt(context.Background(), ptTime)
+	app.wg.Wait()
+
+	req := llm.request(0)
+	require.NotEmpty(t, req.Messages)
+
+	require.Equal(t, "system", req.Messages[0].Role)
+	require.Contains(t, req.Messages[0].Content, "Role: Chief of Staff test instructions.")
+
+	lastMsg := req.Messages[len(req.Messages)-1]
+	require.Equal(t, "user", lastMsg.Role)
+	require.Contains(t, lastMsg.Content, "Check open deliverables.")
+	require.Contains(t, lastMsg.Content, "12:00")
+}
+
+func TestHeartbeatDedupWithinSlot(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, ensureHeartbeatMarkdown(layout.HeartbeatMD))
+
+	llm := newMockLLM(t)
+	expectText(llm, "[[no response]]")
+
+	app, _ := newTestApp(t, layout, 12345, nil, llm)
+
+	loc := loadTimezone()
+	ptTime := time.Date(2026, time.September, 27, 9, 0, 0, 0, loc)
+
+	app.checkHeartbeatAt(context.Background(), ptTime)
+	app.wg.Wait()
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
+
+	ptTime2 := time.Date(2026, time.September, 27, 9, 5, 0, 0, loc)
+	app.checkHeartbeatAt(context.Background(), ptTime2)
+	app.wg.Wait()
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
+
+	ptTime3 := time.Date(2026, time.September, 27, 10, 0, 0, 0, loc)
+	app.checkHeartbeatAt(context.Background(), ptTime3)
+	app.wg.Wait()
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
+}
+
+func TestManualHeartbeatSilent(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, ensureHeartbeatMarkdown(layout.HeartbeatMD))
+
+	llm := newMockLLM(t)
+	expectText(llm, "[[no response]]")
+
+	app, bot := newTestApp(t, layout, 12345, nil, llm)
+	bot.On("SendChatAction", int64(12345), "typing").Return(nil).Maybe()
+
+	app.acceptUpdate(userUpdate(1, 12345, "/heartbeat"))
+	app.wg.Wait()
+
+	bot.AssertNotCalled(t, "SendMessage", mock.Anything, mock.Anything)
+	bot.AssertNotCalled(t, "SendReply", mock.Anything, mock.Anything, mock.Anything)
+	require.Positive(t, app.state.LastHeartbeatAt)
+
+	thread := app.state.Threads["12345"]
+	require.Empty(t, thread.Msgs)
+}
+
+func TestManualHeartbeatMessage(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, ensureHeartbeatMarkdown(layout.HeartbeatMD))
+
+	llm := newMockLLM(t)
+	expectText(llm, "All systems nominal.")
+
+	app, bot := newTestApp(t, layout, 12345, nil, llm)
+	bot.On("SendChatAction", int64(12345), "typing").Return(nil).Maybe()
+	bot.On("SendMessage", int64(12345), "All systems nominal.").Return(nil).Once()
+
+	app.acceptUpdate(userUpdate(1, 12345, "/heartbeat"))
+	app.wg.Wait()
+
+	bot.AssertExpectations(t)
+	require.Positive(t, app.state.LastHeartbeatAt)
+
+	thread := app.state.Threads["12345"]
+	require.Len(t, thread.Msgs, 2)
+	require.Equal(t, "user", thread.Msgs[0].Role)
+	require.Contains(t, thread.Msgs[0].Content, "[Heartbeat check-in]")
+	require.Equal(t, "assistant", thread.Msgs[1].Role)
+	require.Equal(t, "All systems nominal.", thread.Msgs[1].Content)
 }

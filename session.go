@@ -22,7 +22,8 @@ const helpText = `Send a message or a file. I can answer, use tools, and send fi
 
 /cancel stops the current task
 /reset clears this conversation
-/confirm runs an action that asked for confirmation`
+/confirm runs an action that asked for confirmation
+/heartbeat runs a heartbeat check on demand`
 
 type chatRun struct {
 	cancel context.CancelFunc
@@ -37,11 +38,12 @@ type app struct {
 	model    string
 	layout   DataLayout
 	registry *Registry
-	allowed  map[int64]struct{}
-	groupID  int64
-	state    *State
-	root     context.Context
-	engine   *TurnEngine
+	allowed       map[int64]struct{}
+	groupID       int64
+	primaryChatID int64
+	state         *State
+	root          context.Context
+	engine        *TurnEngine
 
 	runs   map[string]*chatRun
 	queues map[string][]Update
@@ -49,20 +51,30 @@ type app struct {
 	wg     sync.WaitGroup
 }
 
-func newApp(bot messenger, llm completer, model string, layout DataLayout, reg *Registry, allowed map[int64]struct{}, groupID int64, state *State, root context.Context) *app {
+func newApp(bot messenger, llm completer, model string, layout DataLayout, reg *Registry, allowed map[int64]struct{}, groupID int64, primaryUser int64, state *State, root context.Context) *app {
+	primaryChat := groupID
+	if primaryChat == 0 {
+		primaryChat = primaryUser
+	}
+	if primaryChat == 0 && len(allowed) == 1 {
+		for id := range allowed {
+			primaryChat = id
+		}
+	}
 	return &app{
-		bot:      bot,
-		llm:      llm,
-		model:    model,
-		layout:   layout,
-		registry: reg,
-		allowed:  allowed,
-		groupID:  groupID,
-		state:    state,
-		root:     root,
-		runs:     map[string]*chatRun{},
-		queues:   map[string][]Update{},
-		gen:      map[string]int{},
+		bot:           bot,
+		llm:           llm,
+		model:         model,
+		layout:        layout,
+		registry:      reg,
+		allowed:       allowed,
+		groupID:       groupID,
+		primaryChatID: primaryChat,
+		state:         state,
+		root:          root,
+		runs:          map[string]*chatRun{},
+		queues:        map[string][]Update{},
+		gen:           map[string]int{},
 		engine: &TurnEngine{
 			Client:    llm,
 			Model:     model,
@@ -115,6 +127,21 @@ func parseUserIDs(s string) (map[int64]struct{}, error) {
 		return nil, fmt.Errorf("set it to your numeric Telegram user id")
 	}
 	return out, nil
+}
+
+func firstUserID(s string) int64 {
+	parts := strings.Split(s, ",")
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := parseUserID(part)
+		if err == nil && id > 0 {
+			return id
+		}
+	}
+	return 0
 }
 
 // parseGroupID reads the shared group chat. Empty means private chats only.
@@ -314,6 +341,9 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	case "confirm":
 		a.runConfirm(ctx, chatKey, gen, u)
 		return
+	case "heartbeat":
+		a.runHeartbeat(ctx, chatKey, gen, u)
+		return
 	}
 
 	text, saved, err := a.userText(ctx, u.Message)
@@ -491,7 +521,7 @@ func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update)
 }
 
 func (a *app) deliver(ctx context.Context, chatID int64, replyTo int, text string, files []OutboundFile) {
-	if strings.TrimSpace(text) != "" {
+	if !isNoResponse(text) {
 		var err error
 		if replyTo != 0 {
 			err = a.bot.SendReply(chatID, text, replyTo)

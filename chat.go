@@ -462,7 +462,8 @@ Think the question through, then send only the short reply.
 *Bold* and _italic_ render. Use them for a few words, not whole sentences. Do not use headings, tables, or nested outlines.
 A list is a few short lines. An older note that says not to use bold was about raw Markdown, which does not render here.
 edit_always is how to change the file above. An older note that says write_always is out of date.
-To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message. Do that when you are addressing them. Their name alone does not notify them.`
+To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message. Do that when you are addressing them. Their name alone does not notify them.
+If there is nothing to say (such as during a heartbeat check-in with no actionable updates), reply strictly with [[no response]] to stay silent.`
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}
@@ -658,7 +659,26 @@ func clipForLog(s string) string {
 	return s[:logContentMax] + "…"
 }
 
+func isNoResponse(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	clean := strings.Trim(lower, "`'\" \n\r\t")
+	if clean == "[[no response]]" || clean == "[no response]" || clean == "[[no-response]]" {
+		return true
+	}
+	if strings.HasPrefix(clean, "[[no response]]") || strings.HasSuffix(clean, "[[no response]]") {
+		return true
+	}
+	return false
+}
+
 func ensureTelegramReply(s string) string {
+	if isNoResponse(s) && strings.TrimSpace(s) != "" {
+		return "[[no response]]"
+	}
 	if strings.TrimSpace(s) != "" {
 		return s
 	}

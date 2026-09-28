@@ -201,7 +201,7 @@ func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64
 		Content: prompt,
 		Sender:  "system",
 		ChatID:  chatID,
-		Time:    now.UTC().Format(time.RFC3339),
+		Time:    now.In(loadTimezone()).Format(time.RFC3339),
 	}
 	snapshot.Msgs = append(snapshot.Msgs, hbMsg)
 

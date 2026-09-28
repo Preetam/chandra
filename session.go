@@ -565,7 +565,7 @@ func userMessage(m *Message, text string, saved savedFile) Msg {
 		Sender:     senderLabel(m),
 		ChatID:     m.Chat.ID,
 		MessageID:  m.MessageID,
-		Time:       time.Unix(m.Date, 0).UTC().Format(time.RFC3339),
+		Time:       time.Unix(m.Date, 0).In(loadTimezone()).Format(time.RFC3339),
 		AttachRel:  saved.Rel,
 		AttachMIME: saved.MIME,
 		AttachName: saved.Name,

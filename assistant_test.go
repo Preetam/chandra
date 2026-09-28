@@ -1400,6 +1400,23 @@ func TestReplyQuoteIsEscapedAndCapped(t *testing.T) {
 	}
 }
 
+func TestUserMessageTimestampInLocalTimezone(t *testing.T) {
+	// 2026-09-28 06:13:25 UTC is 2026-09-27 23:13:25 PDT (-07:00).
+	unix := int64(1790576005)
+	msg := userMessage(&Message{
+		MessageID: 10,
+		Text:      "hello",
+		Date:      unix,
+		Chat:      Chat{ID: 123},
+		From:      &User{ID: 456, Username: "preetam"},
+	}, "hello", savedFile{})
+
+	loc := loadTimezone()
+	expected := time.Unix(unix, 0).In(loc).Format(time.RFC3339)
+	require.Equal(t, expected, msg.Time)
+	require.Contains(t, msg.Time, "-07:00")
+}
+
 func TestSendReplyFallsBackWhenTargetIsGone(t *testing.T) {
 	var sawReply []bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

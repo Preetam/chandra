@@ -32,12 +32,12 @@ type chatRun struct {
 
 // app is one process: Telegram updates in, one active turn per chat, state on disk.
 type app struct {
-	mu       sync.Mutex
-	bot      messenger
-	llm      completer
-	model    string
-	layout   DataLayout
-	registry *Registry
+	mu            sync.Mutex
+	bot           messenger
+	llm           completer
+	model         string
+	layout        DataLayout
+	registry      *Registry
 	allowed       map[int64]struct{}
 	groupID       int64
 	primaryChatID int64

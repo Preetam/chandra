@@ -10,7 +10,11 @@ Personal Telegram assistant. One Go binary. It keeps a conversation per chat and
 - Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back. A recent JPEG, PNG, or GIF is shown to the model; after a few more messages only the saved path remains
 - Answers only the user ids in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.
 
-`/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation.
+`/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation. `/heartbeat` runs a check-in now.
+
+At 9 AM, 12 PM, 3 PM, and 6 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `ALWAYS.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first id in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat.
+
+The system prompt has no clock, so the provider can cache it until `ALWAYS.md` changes. The current time is the `time` on the `<message>` being answered.
 
 Built-in tools are `read_file` and `send_file` (paths relative to the data directory), plus `read_always` and `edit_always`. `read_file` returns text, and attaches a JPEG, PNG, GIF, or PDF for the model to see. The model can also search the web and open a page; OpenRouter does that, and each turn is limited to a few searches. Add another capability by registering a tool; nothing else in the bot has to change.
 
@@ -33,9 +37,14 @@ go run .
 
 ```
 data/
-  state.json    # Telegram offset and chat transcripts
-  inbox/        # files received from Telegram
+  state.json     # Telegram offset and chat transcripts
+  ALWAYS.md      # standing instructions, loaded on every turn and shared by all chats
+  HEARTBEAT.md   # checklist for the scheduled check-ins
+  inbox/         # files received from Telegram
+  backups/always/ALWAYS-YYYY-MM-DD.md   # one copy per day, newest 30 kept
 ```
+
+`ALWAYS.md` is the only long-term memory and the model rewrites it, so a copy is saved once a day (PT). The copy dated a given day is the file as the day before left it. To restore, copy one back over `ALWAYS.md`; the next message picks it up.
 
 ## Deploy
 

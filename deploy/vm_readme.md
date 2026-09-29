@@ -68,7 +68,7 @@ www.isomerous.com
 | Binary | `/usr/local/bin/chandra` |
 | systemd unit | `/etc/systemd/system/chandra.service` |
 | Secrets | `/etc/chandra.env` (mode `600`, root-owned; systemd reads it, process does not need to read the file) |
-| Data root (default) | `/var/lib/chandra` — `state.json`, `inbox/`, `ALWAYS.md` (loaded every turn). Older `memories/` files are left in place. |
+| Data root (default) | `/var/lib/chandra` — `state.json`, `inbox/`, `ALWAYS.md` (loaded every turn), `HEARTBEAT.md`, and `backups/always/` (a daily copy of `ALWAYS.md`, newest 30 kept). These are on the same volume as the data, so they cover a bad edit, not losing the VM. Older `memories/` files are left in place. |
 | Service user | `chandra` — **not** root; data dir must be `chown chandra:chandra` |
 
 Optional: keep bot data on the volume (same backup story as www/mysql):

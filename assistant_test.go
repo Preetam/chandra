@@ -190,11 +190,12 @@ func testLayout(t *testing.T) DataLayout {
 	t.Helper()
 	root := t.TempDir()
 	layout := DataLayout{
-		Root:        root,
-		State:       filepath.Join(root, "state.json"),
-		Inbox:       filepath.Join(root, "inbox"),
-		AlwaysMD:    filepath.Join(root, "ALWAYS.md"),
-		HeartbeatMD: filepath.Join(root, "HEARTBEAT.md"),
+		Root:          root,
+		State:         filepath.Join(root, "state.json"),
+		Inbox:         filepath.Join(root, "inbox"),
+		AlwaysMD:      filepath.Join(root, "ALWAYS.md"),
+		HeartbeatMD:   filepath.Join(root, "HEARTBEAT.md"),
+		AlwaysBackups: filepath.Join(root, "backups", "always"),
 	}
 	if err := layout.EnsureDirs(); err != nil {
 		t.Fatal(err)
@@ -863,7 +864,7 @@ func TestAlwaysLoadedAndReplaced(t *testing.T) {
 	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
 		t.Fatal(err)
 	}
-	prompt := buildSystemPrompt(time.Now(), ChatThread{}, loadAlways(layout.AlwaysMD))
+	prompt := buildSystemPrompt(ChatThread{}, loadAlways(layout.AlwaysMD))
 	if !strings.Contains(prompt, "<always>") || !strings.Contains(prompt, "be brief") {
 		t.Fatal(prompt)
 	}
@@ -1620,4 +1621,124 @@ func TestManualHeartbeatMessage(t *testing.T) {
 	require.Contains(t, thread.Msgs[0].Content, "[Heartbeat check-in]")
 	require.Equal(t, "assistant", thread.Msgs[1].Role)
 	require.Equal(t, "All systems nominal.", thread.Msgs[1].Content)
+}
+
+func TestSystemPromptHasNoClockAndKeepsStablePrefix(t *testing.T) {
+	always := "Role: Chief of Staff."
+	base := buildSystemPrompt(ChatThread{}, always)
+	require.NotContains(t, base, "Current date and time")
+	require.Contains(t, base, "<always>\n"+always+"\n</always>")
+
+	// A summary is appended after the stable text, so it cannot break the cached prefix.
+	withSummary := buildSystemPrompt(ChatThread{Summary: "earlier talk"}, always)
+	require.True(t, strings.HasPrefix(withSummary, base), "summary must only be appended")
+	require.Contains(t, withSummary, "earlier talk")
+
+	require.Equal(t, base, buildSystemPrompt(ChatThread{}, always))
+}
+
+func TestModelSeesTimeOfTheMessageItAnswers(t *testing.T) {
+	llm := newMockLLM(t)
+	expectText(llm, "ok")
+	stamp := "2026-09-29T12:30:00-07:00"
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what time is it", Sender: "P", ChatID: 1, Time: stamp}}}
+	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 1, Sender: "P", Channel: "telegram"}
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, &Registry{}, "", "")
+	require.NoError(t, err)
+
+	req := llm.request(0)
+	require.Equal(t, "system", req.Messages[0].Role)
+	require.NotContains(t, req.Messages[0].Content, "Current date and time")
+	last := req.Messages[len(req.Messages)-1]
+	require.Equal(t, "user", last.Role)
+	require.Contains(t, last.Content, `time="`+stamp+`"`)
+}
+
+func TestBackupAlwaysOncePerDay(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "ALWAYS.md")
+	dir := filepath.Join(root, "backups", "always")
+	loc := loadTimezone()
+	day1 := time.Date(2026, time.September, 29, 0, 5, 0, 0, loc)
+
+	require.NoError(t, os.WriteFile(src, []byte("v1"), 0o600))
+	wrote, err := backupAlways(src, dir, day1, 30)
+	require.NoError(t, err)
+	require.True(t, wrote)
+	got, err := os.ReadFile(filepath.Join(dir, "ALWAYS-2026-09-29.md"))
+	require.NoError(t, err)
+	require.Equal(t, "v1", string(got))
+	info, err := os.Stat(filepath.Join(dir, "ALWAYS-2026-09-29.md"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	// A later check the same day neither rewrites the copy nor reports one.
+	require.NoError(t, os.WriteFile(src, []byte("v2"), 0o600))
+	wrote, err = backupAlways(src, dir, day1.Add(10*time.Hour), 30)
+	require.NoError(t, err)
+	require.False(t, wrote)
+	got, err = os.ReadFile(filepath.Join(dir, "ALWAYS-2026-09-29.md"))
+	require.NoError(t, err)
+	require.Equal(t, "v1", string(got))
+
+	// The next day gets its own copy, and the live file is untouched.
+	wrote, err = backupAlways(src, dir, day1.Add(24*time.Hour), 30)
+	require.NoError(t, err)
+	require.True(t, wrote)
+	got, err = os.ReadFile(filepath.Join(dir, "ALWAYS-2026-09-30.md"))
+	require.NoError(t, err)
+	require.Equal(t, "v2", string(got))
+	live, err := os.ReadFile(src)
+	require.NoError(t, err)
+	require.Equal(t, "v2", string(live))
+}
+
+func TestBackupAlwaysKeepsNewestAndIgnoresOtherFiles(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "ALWAYS.md")
+	dir := filepath.Join(root, "backups", "always")
+	require.NoError(t, os.WriteFile(src, []byte("body"), 0o600))
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	other := filepath.Join(dir, "notes.txt")
+	require.NoError(t, os.WriteFile(other, []byte("keep me"), 0o600))
+
+	loc := loadTimezone()
+	for d := 1; d <= 5; d++ {
+		now := time.Date(2026, time.September, d, 0, 5, 0, 0, loc)
+		_, err := backupAlways(src, dir, now, 3)
+		require.NoError(t, err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	require.Equal(t, []string{"ALWAYS-2026-09-03.md", "ALWAYS-2026-09-04.md", "ALWAYS-2026-09-05.md", "notes.txt"}, names)
+}
+
+func TestBackupAlwaysSkipsEmptyAndMissing(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "ALWAYS.md")
+	dir := filepath.Join(root, "backups", "always")
+	now := time.Date(2026, time.September, 29, 0, 5, 0, 0, loadTimezone())
+
+	wrote, err := backupAlways(src, dir, now, 30)
+	require.NoError(t, err)
+	require.False(t, wrote)
+
+	require.NoError(t, os.WriteFile(src, nil, 0o600))
+	wrote, err = backupAlways(src, dir, now, 30)
+	require.NoError(t, err)
+	require.False(t, wrote)
+	_, statErr := os.Stat(dir)
+	require.True(t, os.IsNotExist(statErr), "nothing to back up, so no directory either")
+
+	wrote, err = backupAlways("", dir, now, 30)
+	require.NoError(t, err)
+	require.False(t, wrote)
+	wrote, err = backupAlways(src, "", now, 30)
+	require.NoError(t, err)
+	require.False(t, wrote)
 }

@@ -1,0 +1,104 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"time"
+)
+
+const (
+	alwaysBackupKeep = 30
+	backupCheckEvery = time.Hour
+)
+
+var alwaysBackupName = regexp.MustCompile(`^ALWAYS-\d{4}-\d{2}-\d{2}\.md$`)
+
+// backupAlways copies ALWAYS.md into dir as ALWAYS-YYYY-MM-DD.md, once per calendar day
+// in now's zone, then keeps the newest keep copies. It reports whether it wrote a copy.
+// The first check of a day runs shortly after midnight, so that day's copy holds the
+// file as the day before left it. An empty or missing file is not copied, so a wipe
+// cannot push good copies out of the window.
+// Edits replace the file by rename, so this read sees a whole file and needs no lock.
+func backupAlways(src, dir string, now time.Time, keep int) (bool, error) {
+	if src == "" || dir == "" {
+		return false, nil
+	}
+	dst := filepath.Join(dir, "ALWAYS-"+now.Format("2006-01-02")+".md")
+	if _, err := os.Stat(dst); err == nil {
+		return false, nil
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	b, err := os.ReadFile(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if len(b) == 0 {
+		return false, nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false, err
+	}
+	if err := atomicWriteFile(dst, b, 0o600); err != nil {
+		return false, err
+	}
+	if err := pruneAlwaysBackups(dir, keep); err != nil {
+		return true, fmt.Errorf("prune backups: %w", err)
+	}
+	return true, nil
+}
+
+// pruneAlwaysBackups removes all but the newest keep backups. The date in the name sorts as text.
+func pruneAlwaysBackups(dir string, keep int) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && alwaysBackupName.MatchString(e.Name()) {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for len(names) > keep {
+		if err := os.Remove(filepath.Join(dir, names[0])); err != nil {
+			return err
+		}
+		names = names[1:]
+	}
+	return nil
+}
+
+// runBackupLoop checks at startup and then hourly. A check is a single stat once today's copy exists.
+func (a *app) runBackupLoop(ctx context.Context) {
+	a.backupAlwaysOnce()
+	ticker := time.NewTicker(backupCheckEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.backupAlwaysOnce()
+		}
+	}
+}
+
+func (a *app) backupAlwaysOnce() {
+	wrote, err := backupAlways(a.layout.AlwaysMD, a.layout.AlwaysBackups, time.Now().In(loadTimezone()), alwaysBackupKeep)
+	if wrote {
+		slog.Info("backed up ALWAYS.md")
+	}
+	if err != nil {
+		slog.Error("back up ALWAYS.md", "err", err.Error())
+	}
+}

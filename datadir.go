@@ -28,21 +28,23 @@ func envDataRoot() string {
 // DataLayout holds resolved paths under the data root.
 // Older memories/ files may still be on disk; the process leaves them alone.
 type DataLayout struct {
-	Root        string
-	State       string
-	Inbox       string
-	AlwaysMD    string
-	HeartbeatMD string
+	Root          string
+	State         string
+	Inbox         string
+	AlwaysMD      string
+	HeartbeatMD   string
+	AlwaysBackups string
 }
 
 func DefaultDataLayout() DataLayout {
 	root := envDataRoot()
 	return DataLayout{
-		Root:        root,
-		State:       filepath.Join(root, "state.json"),
-		Inbox:       filepath.Join(root, "inbox"),
-		AlwaysMD:    filepath.Join(root, "ALWAYS.md"),
-		HeartbeatMD: filepath.Join(root, "HEARTBEAT.md"),
+		Root:          root,
+		State:         filepath.Join(root, "state.json"),
+		Inbox:         filepath.Join(root, "inbox"),
+		AlwaysMD:      filepath.Join(root, "ALWAYS.md"),
+		HeartbeatMD:   filepath.Join(root, "HEARTBEAT.md"),
+		AlwaysBackups: filepath.Join(root, "backups", "always"),
 	}
 }
 

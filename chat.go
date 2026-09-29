@@ -424,8 +424,12 @@ func xmlEscape(s string) string {
 	).Replace(s)
 }
 
-func buildSystemPrompt(nowTZ time.Time, thread ChatThread, always string) string {
-	sys := fmt.Sprintf(`Current date and time: %s (%s)
+// buildSystemPrompt must not embed anything that changes between turns, such as the clock.
+// The provider caches a repeated prompt prefix, so a line that changes every minute would
+// make the whole standing file uncached. The current time is on the <message> being answered.
+// Only the summary, which changes rarely, follows the stable text.
+func buildSystemPrompt(thread ChatThread, always string) string {
+	sys := fmt.Sprintf(`Times are in %s. The current time is the time on the <message> you are answering.
 
 You are Chandra, a personal assistant on Telegram. Be concise and direct.
 Use a tool when it can do the task. After tools, reply with what you found or did.
@@ -451,7 +455,7 @@ You can search the web and open a page. Use that for current facts such as hours
 
 If a tool result says confirmation is required, ask the user to reply /confirm. Do not claim the action already happened.
 The user can send /cancel to stop the current task and /reset to clear this chat.`,
-		nowTZ.Format("2006-01-02 15:04 MST"), timezone)
+		timezone)
 
 	sys += "\n\n<always>\n" + xmlEscape(always) + "\n</always>"
 	sys += `
@@ -480,8 +484,7 @@ type TurnEngine struct {
 
 func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env InboundEnvelope, always string) ([]Msg, string, *PendingTool, error) {
 	tools := append(e.Registry.Definitions(), serverTools()...)
-	nowTZ := time.Now().In(loadTimezone())
-	sysContent := buildSystemPrompt(nowTZ, thread, always)
+	sysContent := buildSystemPrompt(thread, always)
 
 	if i := lastUserMessageIndex(thread.Msgs); i >= 0 {
 		slog.Info("llm message",

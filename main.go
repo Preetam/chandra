@@ -82,6 +82,7 @@ func main() {
 	primaryUser := firstUserID(allowedRaw)
 	a := newApp(bot, llm, model, layout, registry, allowed, groupID, primaryUser, state, ctx)
 	go a.runHeartbeatLoop(ctx)
+	go a.runBackupLoop(ctx)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

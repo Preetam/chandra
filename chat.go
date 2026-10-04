@@ -517,7 +517,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 			Tools:        tools,
 			ToolChoice:   "auto",
 			MaxToolCalls: serverToolBudget(),
-			Reasoning:    &openrouter.ReasoningConfig{Enabled: true},
+			Reasoning:    &openrouter.ReasoningConfig{Enabled: true, Effort: "high"},
 		})
 		if err != nil {
 			return turnMsgs, "", pending, err

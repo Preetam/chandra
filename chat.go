@@ -360,6 +360,9 @@ func wrapUserMessage(m Msg, root string) string {
 		writeAttr(&b, "message_id", strconv.Itoa(m.MessageID))
 	}
 	writeAttr(&b, "time", m.Time)
+	if timestamp, err := time.Parse(time.RFC3339, m.Time); err == nil {
+		writeAttr(&b, "weekday", timestamp.In(loadTimezone()).Weekday().String())
+	}
 	b.WriteString(">")
 	if m.ReplyToID != 0 {
 		b.WriteString("\n<reply_to")
@@ -426,7 +429,8 @@ func xmlEscape(s string) string {
 
 // buildSystemPrompt must not embed anything that changes between turns, such as the clock.
 // The provider caches a repeated prompt prefix, so a line that changes every minute would
-// make the whole standing file uncached. The current time is on the <message> being answered.
+// make the whole standing file uncached. The current date and time are on the <message> being
+// answered, with its weekday provided explicitly in the configured timezone.
 // Only the summary, which changes rarely, follows the stable text.
 func buildSystemPrompt(thread ChatThread, always string) string {
 	sys := fmt.Sprintf(`Times are in %s. The current time is the time on the <message> you are answering.
@@ -436,7 +440,7 @@ Use a tool when it can do the task. After tools, reply with what you found or di
 Do not invent tool results. If a tool returns an error, say so.
 
 People:
-Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. The last <message> is the one to answer.
+Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. Its time attribute gives the date and time; weekday gives the day of week in the configured timezone. The last <message> is the one to answer.
 A Telegram reply has a <reply_to message_id sender> element quoting the earlier message. Use it to see which line this one answers, including a reply to you. A message without it is not answering a specific line.
 A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> element. Its caption is in <caption>.
 

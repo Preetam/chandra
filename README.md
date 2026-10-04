@@ -14,7 +14,7 @@ Personal Telegram assistant. One Go binary. It keeps a conversation per chat and
 
 At 9 AM, 12 PM, 3 PM, and 6 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `ALWAYS.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first id in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat.
 
-The system prompt has no clock, so the provider can cache it until `ALWAYS.md` changes. The current time is the `time` on the `<message>` being answered.
+The system prompt has no clock, so the provider can cache it until `ALWAYS.md` changes. The `<message>` being answered includes its date and time in `time`, plus the explicit day of week in `weekday`.
 
 Built-in tools are `read_file` and `send_file` (paths relative to the data directory), plus `read_always` and `edit_always`. `read_file` returns text, and attaches a JPEG, PNG, GIF, or PDF for the model to see. The model can also search the web and open a page; OpenRouter does that, and each turn is limited to a few searches. Add another capability by registering a tool; nothing else in the bot has to change.
 

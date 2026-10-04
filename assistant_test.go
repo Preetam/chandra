@@ -1652,6 +1652,7 @@ func TestModelSeesTimeOfTheMessageItAnswers(t *testing.T) {
 	last := req.Messages[len(req.Messages)-1]
 	require.Equal(t, "user", last.Role)
 	require.Contains(t, last.Content, `time="`+stamp+`"`)
+	require.Contains(t, last.Content, `weekday="Tuesday"`)
 }
 
 func TestBackupAlwaysOncePerDay(t *testing.T) {

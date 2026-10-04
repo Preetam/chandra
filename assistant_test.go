@@ -1287,8 +1287,8 @@ func TestRequestEnablesReasoningAndWebTools(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ok", reply)
 	req := llm.request(0)
-	if req.Reasoning == nil || !req.Reasoning.Enabled {
-		t.Fatal("reasoning was not enabled")
+	if req.Reasoning == nil || !req.Reasoning.Enabled || req.Reasoning.Effort != "high" {
+		t.Fatalf("reasoning configuration: %+v", req.Reasoning)
 	}
 	if req.MaxToolCalls == nil || *req.MaxToolCalls != 5 {
 		t.Fatalf("tool budget %+v", req.MaxToolCalls)

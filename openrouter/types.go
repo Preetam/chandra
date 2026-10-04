@@ -22,7 +22,8 @@ type ChatCompletionRequest struct {
 
 // ReasoningConfig turns on a model's thinking pass. The thoughts are not shown to the user.
 type ReasoningConfig struct {
-	Enabled bool `json:"enabled"`
+	Enabled bool   `json:"enabled"`
+	Effort  string `json:"effort,omitempty"`
 }
 
 // Message is one chat message (system, user, assistant, or tool).

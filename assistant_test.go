@@ -1655,6 +1655,74 @@ func TestModelSeesTimeOfTheMessageItAnswers(t *testing.T) {
 	require.Contains(t, last.Content, `weekday="Tuesday"`)
 }
 
+func TestStripAssistantEnvelopes(t *testing.T) {
+	parents := "Safeway, UPS if there's time.\n\n<message sender=\"Alex M\" sender_id=\"1000000001\" chat_id=\"-1000000003\" message_id=\"934\" time=\"2026-10-07T10:08:11-07:00\" weekday=\"Wednesday\">\nAlso I have stuff to drop at my parents house\n</message>"
+	require.Equal(t, "Safeway, UPS if there's time.", stripAssistantEnvelopes(parents))
+
+	two := "a\n<message sender=\"A\">one</message>\n\nb\n<message sender=\"A\">Thank you!</message>\n"
+	got := stripAssistantEnvelopes(two)
+	require.NotContains(t, got, "<message")
+	require.NotContains(t, got, "Thank you")
+	require.Contains(t, got, "a")
+	require.Contains(t, got, "b")
+
+	require.Equal(t, "hello", stripAssistantEnvelopes("hello\n<message sender=\"A\">no close"))
+	plain := "no tags here\n"
+	require.Equal(t, plain, stripAssistantEnvelopes(plain))
+}
+
+func TestAssistantReplyDropsForgedEnvelope(t *testing.T) {
+	llm := newMockLLM(t)
+	forged := "UPS if there's time.\n\n<message sender=\"Alex M\" message_id=\"936\" time=\"2026-10-07T10:08:26-07:00\" weekday=\"Wednesday\">\nThank you!\n</message>"
+	expectText(llm, forged)
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "remind him", Sender: "Alex M", SenderID: 1, ChatID: 1, MessageID: 5, Time: "2026-10-07T10:07:58-07:00"}}}
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
+	require.NoError(t, err)
+	require.Equal(t, "UPS if there's time.", reply)
+	require.NotEmpty(t, msgs)
+	require.Equal(t, "UPS if there's time.", msgs[len(msgs)-1].Content)
+	require.NotContains(t, msgs[len(msgs)-1].Content, "<message")
+}
+
+func TestEnvelopeOnlyAssistantStaysSilent(t *testing.T) {
+	llm := newMockLLM(t)
+	expectText(llm, "<message sender=\"Alex M\" message_id=\"934\">\nAlso I have stuff to drop at my parents house\n</message>")
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "list", Sender: "Alex M", Time: "2026-10-07T10:07:48-07:00"}}}
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
+	require.NoError(t, err)
+	require.Equal(t, "[[no response]]", reply)
+	require.Empty(t, msgs)
+}
+
+func TestHistoryHidesForgedEnvelopeFromModel(t *testing.T) {
+	llm := newMockLLM(t)
+	expectText(llm, "ok")
+	forged := "UPS if there's time.\n\n<message sender=\"Alex M\" message_id=\"934\" time=\"2026-10-07T10:08:11-07:00\" weekday=\"Wednesday\">\nAlso I have stuff to drop at my parents house\n</message>"
+	thread := ChatThread{Msgs: []Msg{
+		{Role: "user", Content: "the list", Sender: "Alex M", SenderID: 7, ChatID: 1, MessageID: 3, Time: "2026-10-07T10:07:48-07:00"},
+		{Role: "assistant", Content: forged},
+		{Role: "user", Content: "where did my parents come in", Sender: "Alex M", SenderID: 7, ChatID: 1, MessageID: 4, Time: "2026-10-07T10:08:36-07:00"},
+	}}
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
+	require.NoError(t, err)
+	req := llm.request(0)
+	var assistant string
+	var user string
+	for _, m := range req.Messages {
+		if m.Role == "assistant" {
+			assistant += m.Content
+		}
+		if m.Role == "user" {
+			user += m.Content
+		}
+	}
+	require.NotContains(t, assistant, "<message")
+	require.NotContains(t, assistant, "parents")
+	require.Contains(t, assistant, "UPS if there's time.")
+	require.Contains(t, user, "<message")
+	require.Contains(t, user, "where did my parents come in")
+}
+
 func TestBackupAlwaysOncePerDay(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "ALWAYS.md")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -148,6 +149,10 @@ func msgsToOpenRouter(msgs []Msg, imageRoot string, keepFrom, pdfFrom int) []ope
 		content := m.Content
 		if m.Role == "user" {
 			content = wrapUserMessage(m, imageRoot)
+		} else if m.Role == "assistant" {
+			// A stored reply may already contain a forged envelope. Drop it here so
+			// a later turn cannot treat it as something the user said.
+			content = stripAssistantEnvelopes(content)
 		}
 		om := openrouter.Message{
 			Role:             m.Role,
@@ -427,6 +432,41 @@ func xmlEscape(s string) string {
 	).Replace(s)
 }
 
+// messageEnvelope matches one <message ...>...</message> block, including a multiline body.
+var messageEnvelope = regexp.MustCompile(`(?s)<message\b[^>]*>.*?</message>`)
+
+// stripAssistantEnvelopes removes <message> blocks from assistant text.
+// The model sees user turns in that shape and sometimes continues the transcript
+// by inventing the next one. Anything from an unclosed <message to the end is
+// dropped too. Text with no envelope is returned unchanged.
+func stripAssistantEnvelopes(s string) string {
+	if !strings.Contains(s, "<message") {
+		return s
+	}
+	cleaned := messageEnvelope.ReplaceAllString(s, "")
+	if i := strings.Index(cleaned, "<message"); i >= 0 {
+		cleaned = cleaned[:i]
+	}
+	return strings.TrimRight(cleaned, " \t\r\n")
+}
+
+// assistantText is the assistant completion after envelopes are removed.
+// stored is what goes into the transcript. reply is what Telegram sees.
+// A completion that was only an envelope becomes [[no response]] so delivery
+// stays silent, instead of the empty-reply fallback.
+func assistantText(raw string) (stored, reply string) {
+	if !strings.Contains(raw, "<message") {
+		return raw, strings.TrimSpace(raw)
+	}
+	stored = strings.TrimSpace(stripAssistantEnvelopes(raw))
+	reply = stored
+	if reply == "" {
+		reply = "[[no response]]"
+	}
+	slog.Info("stripped assistant envelope", "before_len", len(raw), "after_len", len(stored))
+	return stored, reply
+}
+
 // buildSystemPrompt must not embed anything that changes between turns, such as the clock.
 // The provider caches a repeated prompt prefix, so a line that changes every minute would
 // make the whole standing file uncached. The current date and time are on the <message> being
@@ -530,7 +570,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 		choice := resp.Choices[0]
 		calls := localToolCalls(normalizeToolCalls(choice.Message.ToolCalls))
 		if len(calls) == 0 {
-			reply := strings.TrimSpace(choice.Message.Content)
+			stored, reply := assistantText(choice.Message.Content)
 			slog.Info("llm message",
 				"role", "assistant",
 				"round", round,
@@ -539,7 +579,10 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 				"reasoning_len", len(choice.Message.Reasoning),
 				"finish_reason", choice.FinishReason,
 			)
-			turnMsgs = append(turnMsgs, Msg{Role: "assistant", Content: choice.Message.Content})
+			// An envelope-only completion is a silent turn. Do not save the forged text.
+			if stored != "" || strings.TrimSpace(choice.Message.Content) == "" {
+				turnMsgs = append(turnMsgs, Msg{Role: "assistant", Content: stored})
+			}
 			return turnMsgs, reply, pending, nil
 		}
 
@@ -556,7 +599,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 		)
 		turnMsgs = append(turnMsgs, Msg{
 			Role:             "assistant",
-			Content:          choice.Message.Content,
+			Content:          stripAssistantEnvelopes(choice.Message.Content),
 			ToolCalls:        calls,
 			Reasoning:        choice.Message.Reasoning,
 			ReasoningDetails: choice.Message.ReasoningDetails,

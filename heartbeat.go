@@ -16,17 +16,17 @@ const (
 
 const defaultHeartbeatMarkdown = `# Heartbeat checklist
 
-Periodic reviews occur at 9 AM, 12 PM, 3 PM, and 6 PM PT.
+Periodic reviews occur at 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM PT.
 Your role is chief of staff: keep the bar high for interrupting.
 
 ## Checkpoints
-- **09:00 PT (Morning):** Review open priorities, carryovers, or critical threads.
-- **12:00 PT (Midday):** Check if any morning thread needs a follow-up or unblocking.
-- **15:00 PT (Afternoon):** Check progress on key tracks, pending decisions.
-- **18:00 PT (End of day):** Flag unresolved items or loose ends for tomorrow.
+- **07:30 PT (Morning kickoff):** Surface today's schedule, time-critical handoffs, and any morning prep while everyone is up and primed.
+- **12:00 PT (Midday):** Check if any morning thread or errand needs a follow-up or unblocking.
+- **15:00 PT (Afternoon):** Check progress on key tracks, afternoon pickups, or pending decisions before end of workday.
+- **19:30 PT (Evening):** Flag unresolved items, car-load/packing prep for tonight, or loose ends for tomorrow.
 
 ## Guidance
-- Use available tools (such as reading notes) if you need context before deciding.
+- Verify against recent chat messages so you never nag about something already completed.
 - If you have an urgent update, an overdue action item, or a timely recommendation, send a concise message.
 - If there is nothing meaningful or actionable requiring attention right now, reply strictly with:
   [[no response]]
@@ -54,9 +54,22 @@ func loadHeartbeat(path string) string {
 	return string(b)
 }
 
-// isHeartbeatHour returns true for the 4 daytime checkpoints: 9 AM, 12 PM, 3 PM, 6 PM PT.
-func isHeartbeatHour(hour int) bool {
-	return hour == 9 || hour == 12 || hour == 15 || hour == 18
+// isHeartbeatSlot returns true for the 4 daytime checkpoints in PT:
+// 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM.
+func isHeartbeatSlot(hour, min int) bool {
+	switch hour {
+	case 7, 19:
+		return min >= 30
+	case 12, 15:
+		return true
+	default:
+		return false
+	}
+}
+
+// isNightlyTidySlot returns true during the 11:30 PM PT window for silent memory consolidation.
+func isNightlyTidySlot(hour, min int) bool {
+	return hour == 23 && min >= 30
 }
 
 func buildHeartbeatPrompt(now time.Time, heartbeat string) string {
@@ -70,9 +83,21 @@ Current time: %s
 
 Review ALWAYS.md, the recent conversation, and the heartbeat checklist above as Chief of Staff:
 1. Look ahead across today and the next 48–72 hours for deadlines, appointments, prep steps that must happen before an event, and unresolved blockers.
-2. Check whether what was already discussed in recent messages makes a reminder redundant—do not repeat nudges that were just answered or handled.
+2. Check whether what was already discussed in recent messages makes a reminder redundant—never nag about something already answered or handled.
 3. If ALWAYS.md has completed items or past dates that should be cleaned up, you may call edit_always even if you stay silent afterward.
 4. If something genuinely needs attention right now (or an approved heartbeat item in ALWAYS.md applies), send a sharp, high-signal message. Otherwise reply strictly with [[no response]].`, timeStr, heartbeat)
+}
+
+func buildNightlyTidyPrompt(now time.Time) string {
+	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
+	return fmt.Sprintf(`[Nightly memory consolidation]
+Current time: %s
+
+This is your silent nightly pass ("sleep") to organize and tighten ALWAYS.md before tomorrow's 7:30 AM check-in. Do not send a user-facing message.
+1. Reconcile with recent conversation: check the recent messages in this chat against ALWAYS.md. If anything was completed, sent, decided, or updated in chat but still appears as open or outdated in ALWAYS.md, update every place that mentions it so you never nag on stale state.
+2. Deduplicate and consolidate: if the same event, packing list, or task is split or repeated across multiple sections, merge it cleanly into one authoritative place.
+3. Prune dead weight: remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep all active priorities, upcoming dates, recurring supplies, health notes, and standing preferences/rules intact.
+4. Use edit_always to apply any needed cleanups, then reply strictly with [[no response]].`, timeStr)
 }
 
 func (a *app) runHeartbeatLoop(ctx context.Context) {
@@ -97,7 +122,11 @@ func (a *app) checkHeartbeat(ctx context.Context) {
 }
 
 func (a *app) checkHeartbeatAt(ctx context.Context, now time.Time) {
-	if !isHeartbeatHour(now.Hour()) {
+	if isNightlyTidySlot(now.Hour(), now.Minute()) {
+		a.checkNightlyTidyAt(ctx, now)
+		return
+	}
+	if !isHeartbeatSlot(now.Hour(), now.Minute()) {
 		return
 	}
 
@@ -131,6 +160,107 @@ func (a *app) checkHeartbeatAt(ctx context.Context, now time.Time) {
 
 	a.launchHeartbeatLocked(chatKey, primaryChat, now)
 	a.mu.Unlock()
+}
+
+func (a *app) checkNightlyTidyAt(ctx context.Context, now time.Time) {
+	loc := now.Location()
+	a.mu.Lock()
+	primaryChat := a.primaryChatID
+	lastAt := a.state.LastTidyAt
+	if primaryChat == 0 {
+		a.mu.Unlock()
+		return
+	}
+	if lastAt > 0 {
+		last := time.Unix(lastAt, 0).In(loc)
+		if last.Year() == now.Year() && last.YearDay() == now.YearDay() {
+			a.mu.Unlock()
+			return
+		}
+	}
+	chatKey := strconv.FormatInt(primaryChat, 10)
+	if _, busy := a.runs[chatKey]; busy {
+		a.mu.Unlock()
+		return
+	}
+	a.state.LastTidyAt = now.Unix()
+	if err := a.layout.SaveState(a.state); err != nil {
+		slog.Error("save nightly tidy state", "err", err.Error())
+	}
+	a.launchNightlyTidyLocked(chatKey, primaryChat, now)
+	a.mu.Unlock()
+}
+
+func (a *app) launchNightlyTidyLocked(chatKey string, chatID int64, now time.Time) {
+	ctx, cancel := context.WithCancel(a.root)
+	gen := a.gen[chatKey]
+	a.runs[chatKey] = &chatRun{cancel: cancel, gen: gen}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer cancel()
+		a.runNightlyTidyTurn(ctx, chatKey, chatID, gen, now)
+
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if cur, ok := a.runs[chatKey]; ok && cur.gen == gen {
+			delete(a.runs, chatKey)
+		}
+		if a.gen[chatKey] != gen {
+			return
+		}
+		q := a.queues[chatKey]
+		if len(q) == 0 {
+			delete(a.queues, chatKey)
+			return
+		}
+		next := q[0]
+		a.queues[chatKey] = q[1:]
+		a.launchLocked(chatKey, next)
+	}()
+}
+
+func (a *app) runNightlyTidyTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
+	// Snapshot ALWAYS.md before nightly consolidation edits it.
+	a.backupAlwaysOnce()
+
+	a.mu.Lock()
+	if a.gen[chatKey] != gen {
+		a.mu.Unlock()
+		return
+	}
+	thread := a.state.getOrInitThread(chatKey)
+	snapshot := thread
+	a.mu.Unlock()
+
+	turnCtx, turnCancel := context.WithTimeout(ctx, turnTimeout)
+	defer turnCancel()
+
+	tidyMsg := Msg{
+		Role:    "user",
+		Content: buildNightlyTidyPrompt(now),
+		Sender:  "system",
+		ChatID:  chatID,
+		Time:    now.In(loadTimezone()).Format(time.RFC3339),
+	}
+	snapshot.Msgs = append(snapshot.Msgs, tidyMsg)
+
+	env := InboundEnvelope{
+		Timestamp: now,
+		ChatID:    chatID,
+		Sender:    "system",
+		Channel:   "nightly_tidy",
+	}
+	sink := &FileSink{}
+	turnCtx = WithFileSink(turnCtx, sink)
+	_, _, _, err := a.engine.RunTurn(turnCtx, snapshot, env, loadAlways(a.layout.AlwaysMD))
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			logModelErr(err)
+		}
+		return
+	}
+	slog.Info("nightly memory consolidation completed")
 }
 
 func (a *app) launchHeartbeatLocked(chatKey string, chatID int64, now time.Time) {

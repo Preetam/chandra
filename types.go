@@ -13,6 +13,7 @@ type State struct {
 	Offset            int64                 `json:"offset"`
 	Threads           map[string]ChatThread `json:"threads"`
 	LastHeartbeatAt   int64                 `json:"last_heartbeat_at,omitempty"`
+	LastTidyAt        int64                 `json:"last_tidy_at,omitempty"`
 	LastWeeklyISOWeek string                `json:"last_weekly_iso_week,omitempty"`
 }
 

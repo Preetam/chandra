@@ -12,7 +12,7 @@ Personal Telegram assistant. One Go binary. It keeps a conversation per chat and
 
 `/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation. `/heartbeat` runs a check-in now.
 
-At 9 AM, 12 PM, 3 PM, and 6 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `ALWAYS.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first id in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat.
+At 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `ALWAYS.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first id in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat. At 11:30 PM PT it runs a silent nightly consolidation pass to reconcile `ALWAYS.md` with the day's conversation and prune stale items.
 
 The system prompt has no clock, so the provider can cache it until `ALWAYS.md` changes. The `<message>` being answered includes its date and time in `time`, plus the explicit day of week in `weekday`.
 

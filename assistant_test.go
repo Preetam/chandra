@@ -1462,12 +1462,18 @@ func TestIsNoResponse(t *testing.T) {
 }
 
 func TestHeartbeatHourSchedule(t *testing.T) {
-	expectedHours := map[int]bool{
-		9: true, 12: true, 15: true, 18: true,
-	}
-	for h := 0; h < 24; h++ {
-		require.Equal(t, expectedHours[h], isHeartbeatHour(h), "hour %d", h)
-	}
+	require.False(t, isHeartbeatSlot(7, 0))
+	require.False(t, isHeartbeatSlot(7, 29))
+	require.True(t, isHeartbeatSlot(7, 30))
+	require.True(t, isHeartbeatSlot(7, 45))
+	require.False(t, isHeartbeatSlot(9, 0))
+	require.True(t, isHeartbeatSlot(12, 0))
+	require.True(t, isHeartbeatSlot(15, 0))
+	require.False(t, isHeartbeatSlot(18, 0))
+	require.False(t, isHeartbeatSlot(19, 15))
+	require.True(t, isHeartbeatSlot(19, 30))
+	require.False(t, isNightlyTidySlot(23, 0))
+	require.True(t, isNightlyTidySlot(23, 30))
 }
 
 func TestHeartbeatSuppressesTelegramOnNoResponse(t *testing.T) {
@@ -1480,7 +1486,7 @@ func TestHeartbeatSuppressesTelegramOnNoResponse(t *testing.T) {
 	app, bot := newTestApp(t, layout, 12345, nil, llm)
 
 	loc := loadTimezone()
-	ptTime := time.Date(2026, time.September, 27, 9, 0, 0, 0, loc)
+	ptTime := time.Date(2026, time.September, 27, 7, 30, 0, 0, loc)
 
 	app.checkHeartbeatAt(context.Background(), ptTime)
 	app.wg.Wait()
@@ -1506,7 +1512,7 @@ func TestHeartbeatDeliversProactiveMessage(t *testing.T) {
 	bot.On("SendMessage", int64(12345), "Good morning. Reminder: 10am design sync today.").Return(nil).Once()
 
 	loc := loadTimezone()
-	ptTime := time.Date(2026, time.September, 27, 9, 0, 0, 0, loc)
+	ptTime := time.Date(2026, time.September, 27, 7, 30, 0, 0, loc)
 
 	app.checkHeartbeatAt(context.Background(), ptTime)
 	app.wg.Wait()
@@ -1560,21 +1566,51 @@ func TestHeartbeatDedupWithinSlot(t *testing.T) {
 	app, _ := newTestApp(t, layout, 12345, nil, llm)
 
 	loc := loadTimezone()
-	ptTime := time.Date(2026, time.September, 27, 9, 0, 0, 0, loc)
+	ptTime := time.Date(2026, time.September, 27, 7, 30, 0, 0, loc)
 
 	app.checkHeartbeatAt(context.Background(), ptTime)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
 
-	ptTime2 := time.Date(2026, time.September, 27, 9, 5, 0, 0, loc)
+	ptTime2 := time.Date(2026, time.September, 27, 7, 35, 0, 0, loc)
 	app.checkHeartbeatAt(context.Background(), ptTime2)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
 
-	ptTime3 := time.Date(2026, time.September, 27, 10, 0, 0, 0, loc)
+	ptTime3 := time.Date(2026, time.September, 27, 8, 30, 0, 0, loc)
 	app.checkHeartbeatAt(context.Background(), ptTime3)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
+}
+
+func TestNightlyTidyEditsAlwaysSilentlyAndBacksUp(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, os.WriteFile(layout.AlwaysMD, []byte("Open: send menu\n"), 0o600))
+
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "c1", "edit_always", `{"changes":[{"old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}]}`, "[[no response]]")
+
+	app, bot := newTestApp(t, layout, 12345, nil, llm)
+	loc := loadTimezone()
+	night := time.Date(2026, time.October, 15, 23, 30, 0, 0, loc)
+
+	app.checkHeartbeatAt(context.Background(), night)
+	app.wg.Wait()
+
+	bot.AssertNotCalled(t, "SendMessage", mock.Anything, mock.Anything)
+	bot.AssertNotCalled(t, "SendReply", mock.Anything, mock.Anything, mock.Anything)
+	require.Equal(t, "Sent menu last week\n", loadAlways(layout.AlwaysMD))
+	require.Empty(t, app.state.Threads["12345"].Msgs)
+
+	// Pre-tidy backup exists with the original content.
+	bak, err := os.ReadFile(filepath.Join(layout.AlwaysBackups, "ALWAYS-2026-10-15.md"))
+	require.NoError(t, err)
+	require.Equal(t, "Open: send menu\n", string(bak))
+
+	// A second tick that night does not run again.
+	app.checkHeartbeatAt(context.Background(), night.Add(5*time.Minute))
+	app.wg.Wait()
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
 }
 
 func TestManualHeartbeatSilent(t *testing.T) {

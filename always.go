@@ -89,7 +89,8 @@ func loadAlways(path string) string {
 	}
 	s := string(b)
 	if len(s) > alwaysContextMaxBytes {
-		s = s[:alwaysContextMaxBytes] + "\n\n… (ALWAYS.md truncated for context size)\n"
+		note := "\n\n… (ALWAYS.md truncated for context size)\n"
+		s = s[:alwaysContextMaxBytes-len(note)] + note
 	}
 	return s
 }
@@ -121,7 +122,7 @@ func registerAlwaysTools(r *Registry, path string) error {
 	file := NewAlwaysFile(path)
 	if err := r.Register(Tool{
 		Name:        "read_always",
-		Description: "Read ALWAYS.md, the standing instructions loaded on every turn.",
+		Description: "Read ALWAYS.md. The full file is already in <always> in the system prompt at the start of every turn, so only call this after an edit_always in the same turn.",
 		Parameters:  optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			if err := ctx.Err(); err != nil {

@@ -20,7 +20,7 @@ const (
 	tokenThreshold         = 200_000
 	toolCompressThreshold  = 120_000
 	bytesPerToken          = 4
-	maxToolResultChars     = 32000
+	maxToolResultChars     = 64000
 	maxToolRoundLoops      = 8
 	turnTimeout            = 3 * time.Minute
 	maxToolCompressIters   = 12
@@ -489,7 +489,7 @@ A Telegram reply has a <reply_to message_id sender> element quoting the earlier 
 A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> element. Its caption is in <caption>.
 
 Standing instructions and memory (ALWAYS.md):
-ALWAYS.md is loaded below on every turn. Edit it with edit_always; read it with read_always.
+The full ALWAYS.md is already loaded below inside <always> on every turn—do not call read_always unless you already called edit_always earlier in the same turn and need to inspect the result. Edit it with edit_always.
 Keep ALWAYS.md sharp and current—treat it as a live operating picture, not an append-only archive:
 - When a fact changes (e.g., a task is done, a menu is sent, a pickup plan settles), update every section that mentions it so stale notes never trigger false reminders later.
 - When an event passes, a task is completed, or a daily list is stale, prune or condense it in the same edit_always call rather than leaving dead weight.
@@ -566,7 +566,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 			Tools:        tools,
 			ToolChoice:   "auto",
 			MaxToolCalls: serverToolBudget(),
-			Reasoning:    &openrouter.ReasoningConfig{Enabled: true, Effort: "max"},
+			Reasoning:    &openrouter.ReasoningConfig{Enabled: true, Effort: "high"},
 		})
 		if err != nil {
 			return turnMsgs, "", pending, err

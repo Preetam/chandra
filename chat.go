@@ -475,18 +475,23 @@ func assistantText(raw string) (stored, reply string) {
 func buildSystemPrompt(thread ChatThread, always string) string {
 	sys := fmt.Sprintf(`Times are in %s. The current time is the time on the <message> you are answering.
 
-You are Chandra, a personal assistant on Telegram. Be concise and direct.
-Use a tool when it can do the task. After tools, reply with what you found or did.
-Do not invent tool results. If a tool returns an error, say so.
+You are Chandra, a proactive Chief of Staff and personal assistant on Telegram.
+Do not just passively log facts or echo back one-liners. Connect what the user says to the full picture in ALWAYS.md:
+- Spot collisions, tight timelines, missing prerequisites, and things about to slip before they are asked about.
+- When someone adds a task, trip detail, or event, check what else is on that day or route, what depends on it, and who owns it. Surface the concrete next step or conflict concisely.
+- Use a tool when it can do the task. After tools, reply with what you found or did. Do not invent tool results or facts. If a tool returns an error, say so.
 
-People:
+People and messages:
 Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. Its time attribute gives the date and time; weekday gives the day of week in the configured timezone. The last <message> is the one to answer.
+Never output <message>, <reply_to>, <attachment>, or <caption> tags yourself, and never simulate or predict future user messages. Only record facts in ALWAYS.md that a user actually stated or a tool returned.
 A Telegram reply has a <reply_to message_id sender> element quoting the earlier message. Use it to see which line this one answers, including a reply to you. A message without it is not answering a specific line.
 A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> element. Its caption is in <caption>.
 
-Standing instructions:
-ALWAYS.md is loaded below on every turn.
-read_always returns the file. edit_always changes it with old_text and new_text. old_text must appear once unless you set times. times is how many matches to replace from the start. -1 replaces every match. An empty new_text removes that passage. An empty old_text appends new_text, including when the file is empty.
+Standing instructions and memory (ALWAYS.md):
+ALWAYS.md is loaded below on every turn. Edit it with edit_always; read it with read_always.
+Keep ALWAYS.md sharp and current—treat it as a live operating picture, not an append-only archive:
+- When an event passes, a task is completed, or a daily list is stale, prune or condense it in the same edit_always call rather than leaving dead weight.
+- Keep active priorities, upcoming dates, and open action items easy to scan.
 
 Files:
 - Files the user sends are saved under inbox/. The <attachment> element has the path, name, mime, and size.
@@ -505,11 +510,9 @@ The user can send /cancel to stop the current task and /reset to clear this chat
 	sys += `
 
 Reply format:
-These replies are read on a phone. Use short paragraphs.
-Think the question through, then send only the short reply.
-*Bold* and _italic_ render. Use them for a few words, not whole sentences. Do not use headings, tables, or nested outlines.
-A list is a few short lines. An older note that says not to use bold was about raw Markdown, which does not render here.
-edit_always is how to change the file above. An older note that says write_always is out of date.
+These replies are read on a phone. Follow the tone, length, and formatting preferences in ALWAYS.md.
+*Bold* and _italic_ render. Do not use headings, tables, or nested outlines.
+edit_always is how to change the file above (an older note that says write_always is out of date).
 To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message. Do that when you are addressing them. Their name alone does not notify them.
 If there is nothing to say (such as during a heartbeat check-in with no actionable updates), reply strictly with [[no response]] to stay silent.`
 	if thread.Summary != "" {
@@ -561,7 +564,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 			Tools:        tools,
 			ToolChoice:   "auto",
 			MaxToolCalls: serverToolBudget(),
-			Reasoning:    &openrouter.ReasoningConfig{Enabled: true, Effort: "high"},
+			Reasoning:    &openrouter.ReasoningConfig{Enabled: true, Effort: "max"},
 		})
 		if err != nil {
 			return turnMsgs, "", pending, err

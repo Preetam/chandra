@@ -118,7 +118,7 @@ func TestServerToolOmitsFunction(t *testing.T) {
 			Type:       "openrouter:web_search",
 			Parameters: map[string]any{"max_uses": 3},
 		}},
-		Reasoning: &ReasoningConfig{Enabled: true, Effort: "high"},
+		Reasoning: &ReasoningConfig{Enabled: true, Effort: "max"},
 	}
 	out, err := json.Marshal(req)
 	if err != nil {
@@ -127,7 +127,7 @@ func TestServerToolOmitsFunction(t *testing.T) {
 	if strings.Contains(string(out), `"function"`) {
 		t.Fatalf("function should be omitted: %s", out)
 	}
-	if !strings.Contains(string(out), `"type":"openrouter:web_search"`) || !strings.Contains(string(out), `"enabled":true`) || !strings.Contains(string(out), `"effort":"high"`) {
+	if !strings.Contains(string(out), `"type":"openrouter:web_search"`) || !strings.Contains(string(out), `"enabled":true`) || !strings.Contains(string(out), `"effort":"max"`) {
 		t.Fatalf("%s", out)
 	}
 }

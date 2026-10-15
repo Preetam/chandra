@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	alwaysContextMaxBytes = 32000
-	alwaysWriteMaxBytes   = 64000
+	alwaysContextMaxBytes = 64000
+	alwaysWriteMaxBytes   = 128000
 	maxAlwaysEdits        = 20
 )
 

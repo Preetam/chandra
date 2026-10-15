@@ -68,7 +68,11 @@ Current time: %s
 %s
 </heartbeat>
 
-Review your standing instructions (ALWAYS.md) and heartbeat checklist above. If you have an update, proactive recommendation, or urgent follow-up, reply with your message. If nothing requires attention right now, reply strictly with [[no response]].`, timeStr, heartbeat)
+Review ALWAYS.md, the recent conversation, and the heartbeat checklist above as Chief of Staff:
+1. Look ahead across today and the next 48–72 hours for deadlines, appointments, prep steps that must happen before an event, and unresolved blockers.
+2. Check whether what was already discussed in recent messages makes a reminder redundant—do not repeat nudges that were just answered or handled.
+3. If ALWAYS.md has completed items or past dates that should be cleaned up, you may call edit_always even if you stay silent afterward.
+4. If something genuinely needs attention right now (or an approved heartbeat item in ALWAYS.md applies), send a sharp, high-signal message. Otherwise reply strictly with [[no response]].`, timeStr, heartbeat)
 }
 
 func (a *app) runHeartbeatLoop(ctx context.Context) {

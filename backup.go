@@ -94,7 +94,11 @@ func (a *app) runBackupLoop(ctx context.Context) {
 }
 
 func (a *app) backupAlwaysOnce() {
-	wrote, err := backupAlways(a.layout.AlwaysMD, a.layout.AlwaysBackups, time.Now().In(loadTimezone()), alwaysBackupKeep)
+	a.backupAlwaysAt(time.Now().In(loadTimezone()))
+}
+
+func (a *app) backupAlwaysAt(now time.Time) {
+	wrote, err := backupAlways(a.layout.AlwaysMD, a.layout.AlwaysBackups, now, alwaysBackupKeep)
 	if wrote {
 		slog.Info("backed up ALWAYS.md")
 	}

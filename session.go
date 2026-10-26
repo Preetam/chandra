@@ -421,7 +421,12 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 		a.mu.Unlock()
 		return
 	}
-	snapshot.Msgs = append(snapshot.Msgs, turnMsgs...)
+	if err == nil && ctx.Err() == nil {
+		snapshot.Msgs = append(snapshot.Msgs, turnMsgs...)
+		if len(snapshot.Msgs) > maxTranscriptMsgs {
+			snapshot.Msgs = snapshot.Msgs[len(snapshot.Msgs)-maxTranscriptMsgs:]
+		}
+	}
 	snapshot.Pending = pending
 	a.state.Threads[chatKey] = snapshot
 	saveErr := a.layout.SaveState(a.state)

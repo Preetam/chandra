@@ -17,7 +17,7 @@ const (
 const defaultHeartbeatMarkdown = `# Heartbeat checklist
 
 Periodic reviews occur at 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM PT.
-Your role is chief of staff: keep the bar high for interrupting.
+Your role is chief of staff: keep the bar high for interrupting. Silence is the default.
 
 ## Checkpoints
 - **07:30 PT (Morning kickoff):** Surface today's schedule, time-critical handoffs, and any morning prep while everyone is up and primed.
@@ -26,8 +26,9 @@ Your role is chief of staff: keep the bar high for interrupting.
 - **19:30 PT (Evening):** Flag unresolved items, car-load/packing prep for tonight, or loose ends for tomorrow.
 
 ## Guidance
-- Verify against recent chat messages so you never nag about something already completed.
-- If you have an urgent update, an overdue action item, or a timely recommendation, send a concise message.
+- Verify against recent chat messages so you never nag about something already completed or already raised today.
+- If recent heartbeats went unanswered, do not repeat the same open item or send filler—wait until the user engages or a genuinely new, time-critical deadline arrives.
+- Never use a heartbeat just for small talk or a standalone vocabulary word.
 - If there is nothing meaningful or actionable requiring attention right now, reply strictly with:
   [[no response]]
 `
@@ -83,9 +84,14 @@ Current time: %s
 
 Review ALWAYS.md, the recent conversation, and the heartbeat checklist above as Chief of Staff:
 1. Look ahead across today and the next 48–72 hours for deadlines, appointments, prep steps that must happen before an event, and unresolved blockers.
-2. Check whether what was already discussed in recent messages makes a reminder redundant—never nag about something already answered or handled.
-3. If ALWAYS.md has completed items or past dates that should be cleaned up, you may call edit_always even if you stay silent afterward.
-4. If something genuinely needs attention right now (or an approved heartbeat item in ALWAYS.md applies), send a sharp, high-signal message. Otherwise reply strictly with [[no response]].`, timeStr, heartbeat)
+2. Check recent messages first: never repeat an item you already raised today, and if earlier heartbeats went unanswered, do not keep nudging the same open loop unless a deadline is imminently closing.
+3. Never use a heartbeat just to teach a standalone vocabulary word or make filler remarks—weave language naturally into real replies only.
+4. Do not call edit_always on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 11:30 PM nightly pass.
+5. Silence is the strong default. If nothing genuinely new and time-critical needs attention right now, reply strictly with [[no response]].`, timeStr, heartbeat)
+}
+
+func buildHeartbeatTranscriptMarker(now time.Time) string {
+	return fmt.Sprintf("[Heartbeat check-in] Current time: %s", now.Format("Monday, Jan 02, 2006 15:04 MST"))
 }
 
 func buildNightlyTidyPrompt(now time.Time) string {
@@ -222,7 +228,7 @@ func (a *app) launchNightlyTidyLocked(chatKey string, chatID int64, now time.Tim
 
 func (a *app) runNightlyTidyTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
 	// Snapshot ALWAYS.md before nightly consolidation edits it.
-	a.backupAlwaysOnce()
+	a.backupAlwaysAt(now)
 
 	a.mu.Lock()
 	if a.gen[chatKey] != gen {
@@ -374,6 +380,7 @@ func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64
 		return
 	}
 	thread = a.state.getOrInitThread(chatKey)
+	hbMsg.Content = buildHeartbeatTranscriptMarker(now)
 	thread.Msgs = append(thread.Msgs, hbMsg)
 	thread.Msgs = append(thread.Msgs, turnMsgs...)
 	if len(thread.Msgs) > maxTranscriptMsgs {

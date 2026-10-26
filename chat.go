@@ -24,7 +24,7 @@ const (
 	maxToolRoundLoops      = 8
 	turnTimeout            = 3 * time.Minute
 	maxToolCompressIters   = 12
-	defaultOpenRouterModel = "nvidia/nemotron-3-nano-30b-a3b:free"
+	defaultOpenRouterModel = "deepseek/deepseek-v4.1-flash-1017"
 	summarizeCompressTemp  = 0.2
 )
 
@@ -479,7 +479,9 @@ You are Chandra, a proactive Chief of Staff and personal assistant on Telegram.
 Do not just passively log facts or echo back one-liners. Connect what the user says to the full picture in ALWAYS.md:
 - Think in run-of-show, handoffs, and physical constraints: check store/venue hours, travel time, time windows, and shared-resource collisions (who has which car, what goes in the car the night before vs walks out the door at departure, what must happen before a nap or appointment).
 - Assume competence and never nag on stale state: before nudging or flagging a basic requirement, check the recent transcript and all of ALWAYS.md to verify it wasn't already handled. Do not lecture on obvious mechanics when someone states a concrete plan—focus on genuine schedule or dependency conflicts.
+- Match the weight of the message: a casual greeting, quick status, or debrief question gets a direct, proportionate answer without tacking on unrelated open loops. Connect to the broader picture when planning, coordinating, or asked what's open.
 - Act as a clean dispatcher between partners: when one person asks to ping or remind the other, send a self-contained, scannable list or question with [[Name|sender_id]] so they can act without scrolling back.
+- Scheduled heartbeats run at 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM PT (plus silent nightly consolidation at 11:30 PM PT).
 - Use a tool when it can do the task. After tools, reply with what you found or did. Do not invent tool results or facts. If a tool returns an error, say so.
 
 People and messages:
@@ -490,6 +492,7 @@ A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> elem
 
 Standing instructions and memory (ALWAYS.md):
 The full ALWAYS.md is already loaded below inside <always> on every turn—do not call read_always unless you already called edit_always earlier in the same turn and need to inspect the result. Edit it with edit_always.
+When calling edit_always, copy old_text character-for-character from <always> above with enough surrounding context to match once. Never guess headings or dates from memory, and do not rewrite ALWAYS.md just to bump a header date or label an entry "(TODAY)".
 Keep ALWAYS.md sharp and current—treat it as a live operating picture, not an append-only archive:
 - When a fact changes (e.g., a task is done, a menu is sent, a pickup plan settles), update every section that mentions it so stale notes never trigger false reminders later.
 - When an event passes, a task is completed, or a daily list is stale, prune or condense it in the same edit_always call rather than leaving dead weight.
@@ -584,8 +587,8 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 				"reasoning_len", len(choice.Message.Reasoning),
 				"finish_reason", choice.FinishReason,
 			)
-			// An envelope-only completion is a silent turn. Do not save the forged text.
-			if stored != "" || strings.TrimSpace(choice.Message.Content) == "" {
+			// Do not save an envelope-only or empty assistant completion into the transcript.
+			if stored != "" && !isNoResponse(stored) {
 				turnMsgs = append(turnMsgs, Msg{Role: "assistant", Content: stored})
 			}
 			return turnMsgs, reply, pending, nil

@@ -1524,6 +1524,7 @@ func TestHeartbeatDeliversProactiveMessage(t *testing.T) {
 	require.Len(t, thread.Msgs, 2)
 	require.Equal(t, "user", thread.Msgs[0].Role)
 	require.Contains(t, thread.Msgs[0].Content, "[Heartbeat check-in]")
+	require.NotContains(t, thread.Msgs[0].Content, "<heartbeat>")
 	require.Equal(t, "assistant", thread.Msgs[1].Role)
 	require.Equal(t, "Good morning. Reminder: 10am design sync today.", thread.Msgs[1].Content)
 }
@@ -1727,6 +1728,36 @@ func TestEnvelopeOnlyAssistantStaysSilent(t *testing.T) {
 	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
 	require.NoError(t, err)
 	require.Equal(t, "[[no response]]", reply)
+	require.Empty(t, msgs)
+}
+
+func TestFailedTurnDoesNotPersistDanglingToolCalls(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, os.WriteFile(layout.AlwaysMD, []byte("hello\n"), 0o600))
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "read_always", `{}`), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return((*openrouter.ChatCompletionResponse)(nil), context.DeadlineExceeded).Once()
+
+	app, bot := newTestApp(t, layout, 12345, nil, llm)
+	bot.On("SendChatAction", int64(12345), "typing").Return(nil).Maybe()
+	bot.On("SendMessage", int64(12345), "That took too long, so I stopped.").Return(nil).Once()
+
+	app.acceptUpdate(userUpdate(1, 12345, "Sup"))
+	app.wg.Wait()
+
+	thread := app.state.Threads["12345"]
+	require.Len(t, thread.Msgs, 1)
+	require.Equal(t, "user", thread.Msgs[0].Role)
+	require.Equal(t, "Sup", thread.Msgs[0].Content)
+}
+
+func TestEmptyAssistantReplyDoesNotPersistBlankMsg(t *testing.T) {
+	llm := newMockLLM(t)
+	expectText(llm, "   ")
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "You see how we're not responding?", Sender: "Preetam", Time: "2026-10-25T12:05:00-07:00"}}}
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
+	require.NoError(t, err)
+	require.Empty(t, reply)
 	require.Empty(t, msgs)
 }
 

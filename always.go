@@ -139,7 +139,8 @@ func registerAlwaysTools(r *Registry, path string) error {
 	}
 	return r.Register(Tool{
 		Name: "edit_always",
-		Description: "Change ALWAYS.md. old_text must appear once unless times is set. " +
+		Description: "Change ALWAYS.md. Copy old_text verbatim from the <always> block in the system prompt—never guess from memory. " +
+			"old_text must appear once unless times is set. " +
 			"times is how many matches to replace from the start. -1 replaces every match. " +
 			"An empty new_text removes the passage. An empty old_text appends new_text, including on an empty file. " +
 			"The edit is loaded on the next message.",

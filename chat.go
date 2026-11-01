@@ -16,9 +16,9 @@ import (
 const logContentMax = 4000
 
 const (
-	maxTranscriptMsgs      = 100
-	tokenThreshold         = 200_000
-	toolCompressThreshold  = 120_000
+	maxTranscriptMsgs      = 40
+	tokenThreshold         = 80_000
+	toolCompressThreshold  = 24_000
 	bytesPerToken          = 4
 	maxToolResultChars     = 64000
 	maxToolRoundLoops      = 8
@@ -468,17 +468,15 @@ func assistantText(raw string) (stored, reply string) {
 }
 
 // buildSystemPrompt must not embed anything that changes between turns, such as the clock.
-// The provider caches a repeated prompt prefix, so a line that changes every minute would
-// make the whole standing file uncached. The current date and time are on the <message> being
-// answered, with its weekday provided explicitly in the configured timezone.
-// Only the summary, which changes rarely, follows the stable text.
-func buildSystemPrompt(thread ChatThread, always string) string {
+// The provider caches a repeated prompt prefix, so static instructions and <persona> come first,
+// followed by <memory>, and finally any conversation summary.
+func buildSystemPrompt(thread ChatThread, persona, memory string) string {
 	sys := fmt.Sprintf(`Times are in %s. The current time is the time on the <message> you are answering.
 
 You are Chandra, a proactive Chief of Staff and personal assistant on Telegram.
-Do not just passively log facts or echo back one-liners. Connect what the user says to the full picture in ALWAYS.md:
-- Think in run-of-show, handoffs, and physical constraints: check store/venue hours, travel time, time windows, and shared-resource collisions (who has which car, what goes in the car the night before vs walks out the door at departure, what must happen before a nap or appointment).
-- Assume competence and never nag on stale state: before nudging or flagging a basic requirement, check the recent transcript and all of ALWAYS.md to verify it wasn't already handled. Do not lecture on obvious mechanics when someone states a concrete plan—focus on genuine schedule or dependency conflicts.
+Do not just passively log facts or echo back one-liners. Connect what the user says to the full picture in <persona> and <memory>:
+- Think in run-of-show, handoffs, and physical constraints: check store/venue hours, travel time, time windows, and shared-resource collisions (who has which car, what gets packed the night before vs at departure, what must happen before a nap or appointment).
+- Assume competence and never nag on stale state: before nudging or flagging a basic requirement, check the recent transcript and <memory> to verify it wasn't already handled. Do not lecture on obvious mechanics when someone states a concrete plan—focus on genuine schedule or dependency conflicts.
 - Match the weight of the message: a casual greeting, quick status, or debrief question gets a direct, proportionate answer without tacking on unrelated open loops. Connect to the broader picture when planning, coordinating, or asked what's open.
 - Act as a clean dispatcher between partners: when one person asks to ping or remind the other, send a self-contained, scannable list or question with [[Name|sender_id]] so they can act without scrolling back.
 - Scheduled heartbeats run at 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM PT (plus silent nightly consolidation at 11:30 PM PT).
@@ -486,17 +484,17 @@ Do not just passively log facts or echo back one-liners. Connect what the user s
 
 People and messages:
 Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. Its time attribute gives the date and time; weekday gives the day of week in the configured timezone. The last <message> is the one to answer.
-Never output <message>, <reply_to>, <attachment>, or <caption> tags yourself, and never simulate or predict future user messages. Only record facts in ALWAYS.md that a user actually stated or a tool returned.
+Never output <message>, <reply_to>, <attachment>, or <caption> tags yourself, and never simulate or predict future user messages. Only record facts in <memory> or <persona> that a user actually stated or a tool returned.
 A Telegram reply has a <reply_to message_id sender> element quoting the earlier message. Use it to see which line this one answers, including a reply to you. A message without it is not answering a specific line.
 A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> element. Its caption is in <caption>.
 
-Standing instructions and memory (ALWAYS.md):
-The full ALWAYS.md is already loaded below inside <always> on every turn—do not call read_always unless you already called edit_always earlier in the same turn and need to inspect the result. Edit it with edit_always.
-When calling edit_always, copy old_text character-for-character from <always> above with enough surrounding context to match once. Never guess headings or dates from memory, and do not rewrite ALWAYS.md just to bump a header date or label an entry "(TODAY)".
-Keep ALWAYS.md sharp and current—treat it as a live operating picture, not an append-only archive:
-- When a fact changes (e.g., a task is done, a menu is sent, a pickup plan settles), update every section that mentions it so stale notes never trigger false reminders later.
-- When an event passes, a task is completed, or a daily list is stale, prune or condense it in the same edit_always call rather than leaving dead weight.
-- Keep active priorities, upcoming dates, and open action items easy to scan.
+Standing persona (PERSONA.md) and working memory (MEMORY.md):
+- <persona> holds standing identity, tone, communication rules, and permanent people context. Change it with edit_persona only when the user explicitly sets or updates a standing rule or preference.
+- <memory> holds active calendar, open tasks, lists, and working context. The full MEMORY.md is already loaded inside <memory> on every turn—do not call read_memory unless you already called edit_memory earlier in the same turn and need to inspect the result.
+- When calling edit_memory or edit_persona, copy old_text character-for-character from <memory> or <persona> below with enough surrounding context to match once. Never guess headings or dates from memory, and do not rewrite MEMORY.md just to bump a header date or label an entry "(TODAY)".
+- Keep MEMORY.md compact and current—treat it as a live operating picture, not an append-only archive:
+  - Write terse bullets (facts, dates, status), not narrative paragraphs or instructions to yourself.
+  - When a fact changes (a task is done, a plan settles), update every section that mentions it and prune completed one-off items in the same edit_memory call.
 
 Files:
 - Files the user sends are saved under inbox/. The <attachment> element has the path, name, mime, and size.
@@ -511,19 +509,50 @@ If a tool result says confirmation is required, ask the user to reply /confirm. 
 The user can send /cancel to stop the current task and /reset to clear this chat.`,
 		timezone)
 
-	sys += "\n\n<always>\n" + xmlEscape(always) + "\n</always>"
+	sys += "\n\n<persona>\n" + xmlEscape(persona) + "\n</persona>"
+	sys += "\n\n<memory>\n" + xmlEscape(memory) + "\n</memory>"
 	sys += `
 
 Reply format:
-These replies are read on a phone. Follow the tone, length, and formatting preferences in ALWAYS.md.
+These replies are read on a phone. Follow the tone, length, and formatting preferences in <persona>.
 *Bold* and _italic_ render. Do not use headings, tables, or nested outlines.
-edit_always is how to change the file above (an older note that says write_always is out of date).
 To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message. Do that when you are addressing them. Their name alone does not notify them.
 If there is nothing to say (such as during a heartbeat check-in with no actionable updates), reply strictly with [[no response]] to stay silent.`
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}
 	return sys
+}
+
+// filterPersistedTurnMsgs strips internal standing-file tool calls (edit_memory, read_memory,
+// edit_persona, read_persona) from the messages saved to state.json after a turn finishes.
+// Because <persona> and <memory> are injected fresh on every turn, keeping their tool JSON
+// and file dumps in the chat transcript only wastes tokens.
+func filterPersistedTurnMsgs(msgs []Msg) []Msg {
+	out := make([]Msg, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Role == "tool" && isStandingToolName(m.Name) {
+			continue
+		}
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			kept := make([]openrouter.ToolCall, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				if !isStandingToolName(tc.Function.Name) {
+					kept = append(kept, tc)
+				}
+			}
+			if len(kept) == 0 {
+				if strings.TrimSpace(m.Content) == "" || isNoResponse(m.Content) {
+					continue
+				}
+				m.ToolCalls = nil
+			} else {
+				m.ToolCalls = kept
+			}
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // TurnEngine runs the model completion and tool execution loop for one turn.
@@ -534,9 +563,9 @@ type TurnEngine struct {
 	ImageRoot string
 }
 
-func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env InboundEnvelope, always string) ([]Msg, string, *PendingTool, error) {
+func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env InboundEnvelope, persona, memory string) ([]Msg, string, *PendingTool, error) {
 	tools := append(e.Registry.Definitions(), serverTools()...)
-	sysContent := buildSystemPrompt(thread, always)
+	sysContent := buildSystemPrompt(thread, persona, memory)
 
 	if i := lastUserMessageIndex(thread.Msgs); i >= 0 {
 		slog.Info("llm message",
@@ -591,7 +620,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 			if stored != "" && !isNoResponse(stored) {
 				turnMsgs = append(turnMsgs, Msg{Role: "assistant", Content: stored})
 			}
-			return turnMsgs, reply, pending, nil
+			return filterPersistedTurnMsgs(turnMsgs), reply, pending, nil
 		}
 
 		for i := range calls {
@@ -664,14 +693,14 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 	return turnMsgs, "", pending, fmt.Errorf("tool loop exceeded %d rounds", maxToolRoundLoops)
 }
 
-func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry, always, imageRoot string) ([]Msg, string, *PendingTool, error) {
+func chatWithTools(ctx context.Context, client completer, model string, thread ChatThread, env InboundEnvelope, reg *Registry, persona, memory, imageRoot string) ([]Msg, string, *PendingTool, error) {
 	engine := &TurnEngine{
 		Client:    client,
 		Model:     model,
 		Registry:  reg,
 		ImageRoot: imageRoot,
 	}
-	return engine.RunTurn(ctx, thread, env, always)
+	return engine.RunTurn(ctx, thread, env, persona, memory)
 }
 
 // runToolCall executes one call, or records a confirmation instead of running it.

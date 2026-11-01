@@ -1,24 +1,24 @@
 # Chandra
 
-Personal Telegram assistant. One Go binary. It keeps a conversation per chat and can call tools.
+Personal Telegram assistant in a single Go binary. It keeps a conversation per chat, loads standing persona and memory files on every turn, runs scheduled check-ins, and calls tools.
 
 ## What it does
 
-- Chats with you on Telegram, with follow-up context saved in `state.json`. Each user message is sent to the model as `<message>`. A caption is `<caption>`, a file is `<attachment path="inbox/..." name="..." mime="..." size="...">`, and a Telegram reply is a `<reply_to>` quote of the earlier message. Chandra's answer quotes the message it is answering. Addressing someone as `[[Name|sender_id]]` pings them.
-- Loads `ALWAYS.md` on every turn. `read_always` reads it. `edit_always` replaces exact passages
-- Calls registered Go tools, then answers from their results
-- Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back. A recent JPEG, PNG, or GIF is shown to the model; after a few more messages only the saved path remains
-- Answers only the user ids in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.
+- Chats with you on Telegram, with recent conversation saved in `state.json`. Each user message is sent to the model as `<message>` with `sender`, `sender_id`, `time`, and `weekday`. A caption is `<caption>`, a file is `<attachment path="inbox/..." name="..." mime="..." size="...">`, and a Telegram reply is a `<reply_to>` quote of the earlier message. Chandra's answer quotes the message it is answering. Addressing someone as `[[Name|sender_id]]` pings them.
+- Separates standing identity from working state:
+  - `PERSONA.md` (`<persona>`) holds standing identity, voice, communication preferences, and people context. `read_persona` and `edit_persona` read and update it when you change a standing rule.
+  - `MEMORY.md` (`<memory>`) holds active calendar entries, open tasks, lists, and working notes. `read_memory` and `edit_memory` read and update it.
+- Keeps the chat transcript token-efficient: internal `edit_memory` / `edit_persona` tool rounds are not persisted in `state.json` after the turn finishes, because the updated files are loaded fresh on the next turn.
+- Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back. A recent JPEG, PNG, or GIF is shown to the model; after a few more messages only the saved path remains.
+- Answers only the user IDs in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.
 
 `/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation. `/heartbeat` runs a check-in now.
 
-At 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `ALWAYS.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first id in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat. At 11:30 PM PT it runs a silent nightly consolidation pass to reconcile `ALWAYS.md` with the day's conversation and prune stale items.
+At 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `PERSONA.md`, `MEMORY.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first ID in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat. At 11:30 PM PT it runs a silent nightly consolidation pass to reconcile `MEMORY.md` with the day's conversation and prune stale items.
 
-The system prompt has no clock, so the provider can cache it until `ALWAYS.md` changes. The `<message>` being answered includes its date and time in `time`, plus the explicit day of week in `weekday`.
+The system prompt has no clock, and static instructions + `<persona>` come first so the provider caches the prefix across turns.
 
-Built-in tools are `read_file` and `send_file` (paths relative to the data directory), plus `read_always` and `edit_always`. `read_file` returns text, and attaches a JPEG, PNG, GIF, or PDF for the model to see. The model can also search the web and open a page; OpenRouter does that, and each turn is limited to a few searches. Add another capability by registering a tool; nothing else in the bot has to change.
-
-Older `memories/` files may still be in the data directory. The process does not read or delete them.
+Built-in tools are `read_file` and `send_file` (paths relative to the data directory), plus `read_memory`, `edit_memory`, `read_persona`, and `edit_persona`. `read_file` returns text, and attaches a JPEG, PNG, GIF, or PDF for the model to see. The model can also search the web and open a page via OpenRouter server tools, with per-turn search and fetch budgets. Add another capability by registering a `Tool` in `tools.go`.
 
 ## Setup
 
@@ -27,7 +27,8 @@ export TELEGRAM_BOT_TOKEN="..."
 export OPENROUTER_API_KEY="..."
 export TELEGRAM_USER_ID="..."
 # optional
-export OPENROUTER_MODEL="..."
+export TELEGRAM_GROUP_ID="-100..."
+export OPENROUTER_MODEL="deepseek/deepseek-v4.1-flash-1017"
 export CHANDRA_DATA_DIR="data"
 
 go run .
@@ -37,18 +38,20 @@ go run .
 
 ```
 data/
-  state.json     # Telegram offset and chat transcripts
-  ALWAYS.md      # standing instructions, loaded on every turn and shared by all chats
-  HEARTBEAT.md   # checklist for the scheduled check-ins
-  inbox/         # files received from Telegram
-  backups/always/ALWAYS-YYYY-MM-DD.md   # one copy per day, newest 30 kept
+  state.json                            # Telegram offset and recent chat transcripts
+  PERSONA.md                            # standing identity, tone, rules, and people context
+  MEMORY.md                             # active calendar, tasks, lists, and working notes
+  HEARTBEAT.md                          # checklist for scheduled check-ins
+  inbox/                                # files received from Telegram
+  backups/persona/PERSONA-YYYY-MM-DD.md # daily copy, newest 30 kept
+  backups/memory/MEMORY-YYYY-MM-DD.md   # daily copy, newest 30 kept
 ```
 
-`ALWAYS.md` is the only long-term memory and the model rewrites it, so a copy is saved once a day (PT). The copy dated a given day is the file as the day before left it. To restore, copy one back over `ALWAYS.md`; the next message picks it up.
+Both `PERSONA.md` and `MEMORY.md` are backed up once a day (PT). The copy dated a given day holds the file as the day before left it. To restore, copy a backup back over `PERSONA.md` or `MEMORY.md`; the next message picks it up.
 
 ## Deploy
 
-A push to `main` runs `.github/workflows/deploy.yml`: tests, then a Linux build, then install on `example.com`. The Actions secret `CHANDRA_DEPLOY_KEY` is an SSH key that can only run `/usr/local/sbin/chandra-deploy`. Secrets stay in `/etc/chandra.env` on the server.
+A push to `main` runs `.github/workflows/deploy.yml`: tests, then a Linux build, then install over SSH using `CHANDRA_DEPLOY_KEY`. Secrets stay in `/etc/chandra.env` on the server.
 
 A manual install from this checkout:
 
@@ -60,5 +63,5 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o chandra .
 ## Tests
 
 ```bash
-go test ./...
+go test -race ./...
 ```

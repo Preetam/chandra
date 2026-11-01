@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -11,91 +12,118 @@ import (
 )
 
 const (
-	alwaysContextMaxBytes = 64000
-	alwaysWriteMaxBytes   = 128000
-	maxAlwaysEdits        = 20
+	standingContextMaxBytes = 64000
+	standingWriteMaxBytes   = 128000
+	maxStandingEdits        = 20
 )
 
-const defaultAlwaysMarkdown = `# Standing instructions
+const defaultPersonaMarkdown = `# Persona
 
-Chandra loads this file on every turn. Change a passage with edit_always.
+Standing identity, tone, and communication rules. Loaded on every turn.
+Change a passage with edit_persona only when the user updates a standing preference or rule.
 `
 
-// AlwaysFile coordinates reading and editing ALWAYS.md safely across concurrent chats.
-type AlwaysFile struct {
+const defaultMemoryMarkdown = `# Memory
+
+Active calendar, open tasks, lists, and working context. Loaded on every turn.
+Keep entries concise and current. Update with edit_memory.
+`
+
+// MarkdownFile coordinates reading and editing a standing markdown file safely across concurrent chats.
+type MarkdownFile struct {
 	mu   sync.Mutex
 	path string
+	name string
 }
 
-func NewAlwaysFile(path string) *AlwaysFile {
-	return &AlwaysFile{path: path}
+func NewMarkdownFile(path string) *MarkdownFile {
+	name := filepath.Base(path)
+	if name == "" || name == "." {
+		name = "file"
+	}
+	return &MarkdownFile{path: path, name: name}
 }
 
-func (a *AlwaysFile) Ensure() error {
-	if a == nil || a.path == "" {
+func (f *MarkdownFile) Ensure(defaultContent string) error {
+	if f == nil || f.path == "" {
 		return nil
 	}
-	_, err := os.Stat(a.path)
+	_, err := os.Stat(f.path)
 	if err == nil {
 		return nil
 	}
 	if !os.IsNotExist(err) {
 		return err
 	}
-	return atomicWriteFile(a.path, []byte(defaultAlwaysMarkdown), 0600)
+	return atomicWriteFile(f.path, []byte(defaultContent), 0600)
 }
 
-func (a *AlwaysFile) Load() string {
-	if a == nil || a.path == "" {
+func (f *MarkdownFile) Load() string {
+	if f == nil || f.path == "" {
 		return ""
 	}
-	return loadAlways(a.path)
+	return loadMarkdownFile(f.path, f.name)
 }
 
-func (a *AlwaysFile) Edit(edits []alwaysEdit) (string, error) {
-	if a == nil || a.path == "" {
+func (f *MarkdownFile) Edit(edits []standingEdit) (string, error) {
+	if f == nil || f.path == "" {
 		return "", fmt.Errorf("no file configured")
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	b, err := os.ReadFile(a.path)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, err := os.ReadFile(f.path)
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
-	next, err := applyAlwaysEdits(string(b), edits)
+	next, err := applyStandingEdits(string(b), edits)
 	if err != nil {
 		return "", err
 	}
-	if len(next) > alwaysWriteMaxBytes {
-		return "", fmt.Errorf("ALWAYS.md would be too large")
+	if len(next) > standingWriteMaxBytes {
+		return "", fmt.Errorf("%s would be too large", f.name)
 	}
 	if next == string(b) {
-		return "ALWAYS.md already had that text.", nil
+		return fmt.Sprintf("%s already had that text.", f.name), nil
 	}
-	if err := atomicWriteFile(a.path, []byte(next), 0600); err != nil {
+	if err := atomicWriteFile(f.path, []byte(next), 0600); err != nil {
 		return "", err
 	}
-	return "ALWAYS.md updated. It will be loaded on the next message.", nil
+	return fmt.Sprintf("%s updated. It will be loaded on the next message.", f.name), nil
 }
 
-func ensureAlwaysMarkdown(path string) error {
-	return NewAlwaysFile(path).Ensure()
+func ensurePersonaMarkdown(path string) error {
+	return NewMarkdownFile(path).Ensure(defaultPersonaMarkdown)
 }
 
-func loadAlways(path string) string {
+func ensureMemoryMarkdown(path string) error {
+	return NewMarkdownFile(path).Ensure(defaultMemoryMarkdown)
+}
+
+func loadPersona(path string) string {
+	return loadMarkdownFile(path, "PERSONA.md")
+}
+
+func loadMemory(path string) string {
+	return loadMarkdownFile(path, "MEMORY.md")
+}
+
+func loadMarkdownFile(path, label string) string {
+	if path == "" {
+		return ""
+	}
 	b, err := os.ReadFile(path)
 	if err != nil || len(b) == 0 {
 		return ""
 	}
 	s := string(b)
-	if len(s) > alwaysContextMaxBytes {
-		note := "\n\n… (ALWAYS.md truncated for context size)\n"
-		s = s[:alwaysContextMaxBytes-len(note)] + note
+	if len(s) > standingContextMaxBytes {
+		note := fmt.Sprintf("\n\n… (%s truncated for context size)\n", label)
+		s = s[:standingContextMaxBytes-len(note)] + note
 	}
 	return s
 }
 
-type alwaysEdit struct {
+type standingEdit struct {
 	old   string
 	new   string
 	mode  editPick
@@ -112,23 +140,47 @@ const (
 	editTimes
 )
 
-type alwaysSpan struct {
+type standingSpan struct {
 	start int
 	end   int
 	text  string
 }
 
-func registerAlwaysTools(r *Registry, path string) error {
-	file := NewAlwaysFile(path)
+func editChangesSchema(fileLabel string) map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"changes": map[string]any{
+				"type":        "array",
+				"description": fmt.Sprintf("Replacements to apply to %s together. Each old_text is matched against the current file.", fileLabel),
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"old_text": map[string]any{"type": "string", "description": "Exact text. Empty appends new_text to the end."},
+						"new_text": map[string]any{"type": "string", "description": "Replacement. Empty removes the matched text."},
+						"times":    map[string]any{"type": "integer", "description": "How many matches to replace from the start. -1 replaces every match."},
+					},
+					"required": []string{"old_text", "new_text"},
+				},
+			},
+		},
+		"required": []string{"changes"},
+	}
+}
+
+func registerMemoryTools(r *Registry, personaPath, memoryPath string) error {
+	personaFile := NewMarkdownFile(personaPath)
+	memoryFile := NewMarkdownFile(memoryPath)
+
 	if err := r.Register(Tool{
-		Name:        "read_always",
-		Description: "Read ALWAYS.md. The full file is already in <always> in the system prompt at the start of every turn, so only call this after an edit_always in the same turn.",
+		Name:        "read_memory",
+		Description: "Read MEMORY.md. The full file is already in <memory> in the system prompt at the start of every turn, so only call this after an edit_memory in the same turn.",
 		Parameters:  optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			s := file.Load()
+			s := memoryFile.Load()
 			if s == "" {
 				return "(empty)", nil
 			}
@@ -137,54 +189,84 @@ func registerAlwaysTools(r *Registry, path string) error {
 	}); err != nil {
 		return err
 	}
-	return r.Register(Tool{
-		Name: "edit_always",
-		Description: "Change ALWAYS.md. Copy old_text verbatim from the <always> block in the system prompt—never guess from memory. " +
+
+	if err := r.Register(Tool{
+		Name: "edit_memory",
+		Description: "Change MEMORY.md. Copy old_text verbatim from the <memory> block in the system prompt—never guess from memory. " +
 			"old_text must appear once unless times is set. " +
 			"times is how many matches to replace from the start. -1 replaces every match. " +
 			"An empty new_text removes the passage. An empty old_text appends new_text, including on an empty file. " +
 			"The edit is loaded on the next message.",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"changes": map[string]any{
-					"type":        "array",
-					"description": "Replacements to apply together. Each old_text is matched against the current file.",
-					"items": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"old_text": map[string]any{"type": "string", "description": "Exact text. Empty appends new_text to the end."},
-							"new_text": map[string]any{"type": "string", "description": "Replacement. Empty removes the matched text."},
-							"times":    map[string]any{"type": "integer", "description": "How many matches to replace from the start. -1 replaces every match."},
-						},
-						"required": []string{"old_text", "new_text"},
-					},
-				},
-			},
-			"required": []string{"changes"},
-		},
+		Parameters: editChangesSchema("MEMORY.md"),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			edits, err := parseAlwaysEdits(args)
+			edits, err := parseStandingEdits(args)
 			if err != nil {
 				return "", err
 			}
-			return file.Edit(edits)
+			return memoryFile.Edit(edits)
+		},
+	}); err != nil {
+		return err
+	}
+
+	if err := r.Register(Tool{
+		Name:        "read_persona",
+		Description: "Read PERSONA.md. The full file is already in <persona> in the system prompt at the start of every turn, so only call this after an edit_persona in the same turn.",
+		Parameters:  optionalProps(),
+		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			s := personaFile.Load()
+			if s == "" {
+				return "(empty)", nil
+			}
+			return s, nil
+		},
+	}); err != nil {
+		return err
+	}
+
+	return r.Register(Tool{
+		Name: "edit_persona",
+		Description: "Change PERSONA.md (standing identity, tone, communication rules, and permanent people context). " +
+			"Only call this when the user explicitly sets or changes a standing preference or rule. " +
+			"Copy old_text verbatim from <persona> in the system prompt.",
+		Parameters: editChangesSchema("PERSONA.md"),
+		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			edits, err := parseStandingEdits(args)
+			if err != nil {
+				return "", err
+			}
+			return personaFile.Edit(edits)
 		},
 	})
 }
 
-func parseAlwaysEdits(args map[string]any) ([]alwaysEdit, error) {
+func isStandingToolName(name string) bool {
+	switch name {
+	case "edit_memory", "read_memory", "edit_persona", "read_persona":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseStandingEdits(args map[string]any) ([]standingEdit, error) {
 	raw, ok := args["changes"].([]any)
 	if !ok || len(raw) == 0 {
 		return nil, fmt.Errorf("changes is required")
 	}
-	if len(raw) > maxAlwaysEdits {
+	if len(raw) > maxStandingEdits {
 		return nil, fmt.Errorf("too many changes")
 	}
-	out := make([]alwaysEdit, 0, len(raw))
+	out := make([]standingEdit, 0, len(raw))
 	for i, item := range raw {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -195,7 +277,7 @@ func parseAlwaysEdits(args map[string]any) ([]alwaysEdit, error) {
 		if !okOld || !okNew {
 			return nil, fmt.Errorf("change %d needs old_text and new_text", i+1)
 		}
-		edit := alwaysEdit{old: old, new: newText}
+		edit := standingEdit{old: old, new: newText}
 		times, hasTimes, err := editInt(m, "times")
 		if err != nil {
 			return nil, fmt.Errorf("change %d: %w", i+1, err)
@@ -214,10 +296,10 @@ func parseAlwaysEdits(args map[string]any) ([]alwaysEdit, error) {
 	return out, nil
 }
 
-// applyAlwaysEdits checks every replacement against the same text, then applies them together.
+// applyStandingEdits checks every replacement against the same text, then applies them together.
 // A miss, a repeated match, or an overlap returns an error and the caller must not write.
-func applyAlwaysEdits(current string, edits []alwaysEdit) (string, error) {
-	spans := make([]alwaysSpan, 0, len(edits))
+func applyStandingEdits(current string, edits []standingEdit) (string, error) {
+	spans := make([]standingSpan, 0, len(edits))
 	var appended []string
 	for i, edit := range edits {
 		if edit.old == "" {
@@ -239,7 +321,7 @@ func applyAlwaysEdits(current string, edits []alwaysEdit) (string, error) {
 			return "", err
 		}
 		for _, start := range chosen {
-			spans = append(spans, alwaysSpan{start: start, end: start + len(edit.old), text: edit.new})
+			spans = append(spans, standingSpan{start: start, end: start + len(edit.old), text: edit.new})
 		}
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
@@ -274,7 +356,7 @@ func matchStarts(s, sub string) []int {
 	return starts
 }
 
-func chooseMatches(hits []int, edit alwaysEdit, n int) ([]int, error) {
+func chooseMatches(hits []int, edit standingEdit, n int) ([]int, error) {
 	switch edit.mode {
 	case editAll:
 		return hits, nil

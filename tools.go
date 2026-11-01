@@ -128,9 +128,8 @@ func (r *Registry) Call(ctx context.Context, name, rawArgs string) (string, erro
 }
 
 // registerBuiltinTools adds the tools that ship with the bot.
-// A later capability, including Mazaa, is another Register call.
 func registerBuiltinTools(r *Registry, layout DataLayout) error {
-	if err := registerAlwaysTools(r, layout.AlwaysMD); err != nil {
+	if err := registerMemoryTools(r, layout.PersonaMD, layout.MemoryMD); err != nil {
 		return err
 	}
 	if err := registerReadFile(r, layout.Root); err != nil {

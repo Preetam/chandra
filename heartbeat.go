@@ -82,11 +82,11 @@ Current time: %s
 %s
 </heartbeat>
 
-Review ALWAYS.md, the recent conversation, and the heartbeat checklist above as Chief of Staff:
+Review <persona>, <memory>, the recent conversation, and the heartbeat checklist above as Chief of Staff:
 1. Look ahead across today and the next 48–72 hours for deadlines, appointments, prep steps that must happen before an event, and unresolved blockers.
 2. Check recent messages first: never repeat an item you already raised today, and if earlier heartbeats went unanswered, do not keep nudging the same open loop unless a deadline is imminently closing.
 3. Never use a heartbeat just to teach a standalone vocabulary word or make filler remarks—weave language naturally into real replies only.
-4. Do not call edit_always on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 11:30 PM nightly pass.
+4. Do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 11:30 PM nightly pass.
 5. Silence is the strong default. If nothing genuinely new and time-critical needs attention right now, reply strictly with [[no response]].`, timeStr, heartbeat)
 }
 
@@ -99,11 +99,11 @@ func buildNightlyTidyPrompt(now time.Time) string {
 	return fmt.Sprintf(`[Nightly memory consolidation]
 Current time: %s
 
-This is your silent nightly pass ("sleep") to organize and tighten ALWAYS.md before tomorrow's 7:30 AM check-in. Do not send a user-facing message.
-1. Reconcile with recent conversation: check the recent messages in this chat against ALWAYS.md. If anything was completed, sent, decided, or updated in chat but still appears as open or outdated in ALWAYS.md, update every place that mentions it so you never nag on stale state.
-2. Deduplicate and consolidate: if the same event, packing list, or task is split or repeated across multiple sections, merge it cleanly into one authoritative place.
-3. Prune dead weight: remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep all active priorities, upcoming dates, recurring supplies, health notes, and standing preferences/rules intact.
-4. Use edit_always to apply any needed cleanups, then reply strictly with [[no response]].`, timeStr)
+This is your silent nightly pass ("sleep") to organize and tighten MEMORY.md before tomorrow's 7:30 AM check-in. Do not send a user-facing message, and do not touch PERSONA.md.
+1. Reconcile with recent conversation: check the recent messages in this chat against <memory>. If anything was completed, sent, decided, or updated in chat but still appears as open or outdated in MEMORY.md, update every place that mentions it so you never nag on stale state.
+2. Deduplicate and consolidate: if the same event, list, or task is split or repeated across multiple sections, merge it cleanly into one authoritative place.
+3. Prune dead weight and keep it token-efficient: remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep bullets terse and scannable.
+4. Use edit_memory to apply any needed cleanups, then reply strictly with [[no response]].`, timeStr)
 }
 
 func (a *app) runHeartbeatLoop(ctx context.Context) {
@@ -227,8 +227,8 @@ func (a *app) launchNightlyTidyLocked(chatKey string, chatID int64, now time.Tim
 }
 
 func (a *app) runNightlyTidyTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
-	// Snapshot ALWAYS.md before nightly consolidation edits it.
-	a.backupAlwaysAt(now)
+	// Snapshot PERSONA.md and MEMORY.md before nightly consolidation edits memory.
+	a.backupStandingAt(now)
 
 	a.mu.Lock()
 	if a.gen[chatKey] != gen {
@@ -259,7 +259,7 @@ func (a *app) runNightlyTidyTurn(ctx context.Context, chatKey string, chatID int
 	}
 	sink := &FileSink{}
 	turnCtx = WithFileSink(turnCtx, sink)
-	_, _, _, err := a.engine.RunTurn(turnCtx, snapshot, env, loadAlways(a.layout.AlwaysMD))
+	_, _, _, err := a.engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			logModelErr(err)
@@ -353,7 +353,7 @@ func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64
 	}
 	sink := &FileSink{}
 	turnCtx = WithFileSink(turnCtx, sink)
-	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, loadAlways(a.layout.AlwaysMD))
+	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
 	if err != nil || ctx.Err() != nil {
 		pending = nil
 	}

@@ -15,7 +15,7 @@ func TestLoadSaveStateRoundTrip(t *testing.T) {
 		Offset: 42,
 		Threads: map[string]ChatThread{"abc": {Summary: "hi", Msgs: []Msg{
 			{Role: "user", Content: "hello"},
-			{Role: "assistant", Content: "", ToolCalls: []openrouter.ToolCall{toolCall("c1", "read_always")}},
+			{Role: "assistant", Content: "", ToolCalls: []openrouter.ToolCall{toolCall("c1", "read_memory")}},
 			{Role: "tool", ToolCallID: "c1", Content: "file"},
 			{Role: "assistant", Content: "done"},
 		}}},

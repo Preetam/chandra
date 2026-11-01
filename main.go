@@ -61,8 +61,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "create data dirs: %v\n", err)
 		os.Exit(1)
 	}
-	if err := ensureAlwaysMarkdown(layout.AlwaysMD); err != nil {
-		fmt.Fprintf(os.Stderr, "ensure ALWAYS.md: %v\n", err)
+	if err := ensurePersonaMarkdown(layout.PersonaMD); err != nil {
+		fmt.Fprintf(os.Stderr, "ensure PERSONA.md: %v\n", err)
+		os.Exit(1)
+	}
+	if err := ensureMemoryMarkdown(layout.MemoryMD); err != nil {
+		fmt.Fprintf(os.Stderr, "ensure MEMORY.md: %v\n", err)
 		os.Exit(1)
 	}
 	if err := ensureHeartbeatMarkdown(layout.HeartbeatMD); err != nil {

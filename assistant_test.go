@@ -190,12 +190,14 @@ func testLayout(t *testing.T) DataLayout {
 	t.Helper()
 	root := t.TempDir()
 	layout := DataLayout{
-		Root:          root,
-		State:         filepath.Join(root, "state.json"),
-		Inbox:         filepath.Join(root, "inbox"),
-		AlwaysMD:      filepath.Join(root, "ALWAYS.md"),
-		HeartbeatMD:   filepath.Join(root, "HEARTBEAT.md"),
-		AlwaysBackups: filepath.Join(root, "backups", "always"),
+		Root:           root,
+		State:          filepath.Join(root, "state.json"),
+		Inbox:          filepath.Join(root, "inbox"),
+		PersonaMD:      filepath.Join(root, "PERSONA.md"),
+		MemoryMD:       filepath.Join(root, "MEMORY.md"),
+		HeartbeatMD:    filepath.Join(root, "HEARTBEAT.md"),
+		PersonaBackups: filepath.Join(root, "backups", "persona"),
+		MemoryBackups:  filepath.Join(root, "backups", "memory"),
 	}
 	if err := layout.EnsureDirs(); err != nil {
 		t.Fatal(err)
@@ -246,7 +248,7 @@ func TestToolResultKeepsCallID(t *testing.T) {
 	}))
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "say hi"}}}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 1, Sender: "p", Channel: "telegram"}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "the tool said hi", reply)
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
@@ -274,7 +276,7 @@ func TestToolErrorIsReturnedToModel(t *testing.T) {
 		},
 	}))
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "it failed", reply)
 	require.Contains(t, requestText(llm.request(1)), "disk full")
@@ -292,7 +294,7 @@ func TestInvalidToolArgsAreNotRetried(t *testing.T) {
 			return "nope", nil
 		},
 	}))
-	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "", "")
 	require.NoError(t, err)
 	require.Zero(t, calls)
 	require.Contains(t, requestText(llm.request(1)), "invalid arguments")
@@ -310,7 +312,7 @@ func TestToolLoopBound(t *testing.T) {
 			return "again", nil
 		},
 	}))
-	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "", "")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "exceeded")
 	require.Equal(t, maxToolRoundLoops, calls)
@@ -322,11 +324,11 @@ func TestFollowUpKeepsContext(t *testing.T) {
 	reg := &Registry{}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 9, MessageID: 1, Sender: "p", Channel: "telegram"}
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "the color is blue"}}}
-	msgs, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
+	msgs, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "", "")
 	require.NoError(t, err)
 	thread.Msgs = append(thread.Msgs, msgs...)
 	thread.Msgs = append(thread.Msgs, Msg{Role: "user", Content: "what color?"})
-	_, _, _, err = chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "")
+	_, _, _, err = chatWithTools(context.Background(), llm, "m", thread, env, reg, "", "", "")
 	require.NoError(t, err)
 	followUp := requestText(llm.request(1))
 	require.Contains(t, followUp, "the color is blue")
@@ -345,7 +347,7 @@ func TestConfirmDoesNotRunUntilCommand(t *testing.T) {
 			return "bought tea", nil
 		},
 	}))
-	_, reply, pending, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "buy tea"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
+	_, reply, pending, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "buy tea"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "", "")
 	require.NoError(t, err)
 	require.Zero(t, calls)
 	require.NotNil(t, pending)
@@ -363,13 +365,13 @@ func TestBuiltinToolsRegistered(t *testing.T) {
 	for _, d := range reg.Definitions() {
 		names[d.Function.Name] = true
 	}
-	for _, name := range []string{"send_file", "read_file", "read_always", "edit_always"} {
+	for _, name := range []string{"send_file", "read_file", "read_memory", "edit_memory", "read_persona", "edit_persona"} {
 		if !names[name] {
 			t.Fatalf("missing %s in %v", name, names)
 		}
 	}
-	if names["write_always"] {
-		t.Fatal("write_always should be edit_always")
+	if names["write_always"] || names["edit_always"] || names["read_always"] {
+		t.Fatalf("legacy always tool still registered: %v", names)
 	}
 	if names["update_daily_memory"] {
 		t.Fatalf("daily memory tool still registered: %v", names)
@@ -855,140 +857,155 @@ func TestInboundNameStripsPath(t *testing.T) {
 	}
 }
 
-func TestAlwaysLoadedAndReplaced(t *testing.T) {
+func TestPersonaAndMemoryLoadedAndReplaced(t *testing.T) {
 	layout := testLayout(t)
-	if err := os.WriteFile(layout.AlwaysMD, []byte("be brief"), 0o600); err != nil {
+	if err := os.WriteFile(layout.PersonaMD, []byte("be brief"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(layout.MemoryMD, []byte("buy milk"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reg := &Registry{}
-	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
+	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
 		t.Fatal(err)
 	}
-	prompt := buildSystemPrompt(ChatThread{}, loadAlways(layout.AlwaysMD))
-	if !strings.Contains(prompt, "<always>") || !strings.Contains(prompt, "be brief") {
+	prompt := buildSystemPrompt(ChatThread{}, loadPersona(layout.PersonaMD), loadMemory(layout.MemoryMD))
+	if !strings.Contains(prompt, "<persona>\nbe brief\n</persona>") || !strings.Contains(prompt, "<memory>\nbuy milk\n</memory>") {
 		t.Fatal(prompt)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"be brief","new_text":"prefer lists"}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_persona", `{"changes":[{"old_text":"be brief","new_text":"prefer lists"}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "prefer lists" {
+	if got := loadPersona(layout.PersonaMD); got != "prefer lists" {
 		t.Fatalf("got %q", got)
 	}
-	if err := ensureAlwaysMarkdown(layout.AlwaysMD); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"buy milk","new_text":"bought milk"}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "prefer lists" {
-		t.Fatalf("ensure overwrote the file: %q", got)
+	if got := loadMemory(layout.MemoryMD); got != "bought milk" {
+		t.Fatalf("got %q", got)
+	}
+	if err := ensurePersonaMarkdown(layout.PersonaMD); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMemoryMarkdown(layout.MemoryMD); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadPersona(layout.PersonaMD); got != "prefer lists" {
+		t.Fatalf("ensure overwrote persona: %q", got)
+	}
+	if got := loadMemory(layout.MemoryMD); got != "bought milk" {
+		t.Fatalf("ensure overwrote memory: %q", got)
 	}
 }
 
-func TestEditAlwaysPatchesWithoutRewriting(t *testing.T) {
+func TestEditMemoryPatchesWithoutRewriting(t *testing.T) {
 	layout := testLayout(t)
 	original := "alpha\nbeta\ngamma\n"
-	if err := os.WriteFile(layout.AlwaysMD, []byte(original), 0o600); err != nil {
+	if err := os.WriteFile(layout.MemoryMD, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reg := &Registry{}
-	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
+	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
 		t.Fatal(err)
 	}
-	_, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"beta","new_text":"BETA"},{"old_text":"gamma\n","new_text":"gamma\nmore\n"}]}`)
+	_, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"beta","new_text":"BETA"},{"old_text":"gamma\n","new_text":"gamma\nmore\n"}]}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "alpha\nBETA\ngamma\nmore\n" {
+	if got := loadMemory(layout.MemoryMD); got != "alpha\nBETA\ngamma\nmore\n" {
 		t.Fatalf("got %q", got)
 	}
-	before := loadAlways(layout.AlwaysMD)
-	_, err = reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"missing","new_text":"x"}]}`)
+	before := loadMemory(layout.MemoryMD)
+	_, err = reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"missing","new_text":"x"}]}`)
 	if err == nil {
 		t.Fatal("missing text should fail")
 	}
-	_, err = reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":""}]}`)
+	_, err = reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":""}]}`)
 	if err == nil {
 		t.Fatal("repeated text should fail")
 	}
-	_, err = reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"alpha\nBETA","new_text":"x"},{"old_text":"BETA\ngamma","new_text":"y"}]}`)
+	_, err = reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"alpha\nBETA","new_text":"x"},{"old_text":"BETA\ngamma","new_text":"y"}]}`)
 	if err == nil {
 		t.Fatal("overlapping text should fail")
 	}
-	if got := loadAlways(layout.AlwaysMD); got != before {
+	if got := loadMemory(layout.MemoryMD); got != before {
 		t.Fatalf("failed edits changed the file: %q", got)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"more\n","new_text":""}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"more\n","new_text":""}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "alpha\nBETA\ngamma\n" {
+	if got := loadMemory(layout.MemoryMD); got != "alpha\nBETA\ngamma\n" {
 		t.Fatalf("remove got %q", got)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"","new_text":"tail\n"}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"","new_text":"tail\n"}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "alpha\nBETA\ngamma\ntail\n" {
+	if got := loadMemory(layout.MemoryMD); got != "alpha\nBETA\ngamma\ntail\n" {
 		t.Fatalf("append got %q", got)
 	}
 }
 
-func TestEditAlwaysFillsAnEmptyFile(t *testing.T) {
+func TestEditMemoryFillsAnEmptyFile(t *testing.T) {
 	layout := testLayout(t)
-	if err := os.WriteFile(layout.AlwaysMD, nil, 0o600); err != nil {
+	if err := os.WriteFile(layout.MemoryMD, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reg := &Registry{}
-	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
+	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"","new_text":"first\n"}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"","new_text":"first\n"}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "first\n" {
+	if got := loadMemory(layout.MemoryMD); got != "first\n" {
 		t.Fatalf("got %q", got)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"","new_text":""}]}`); err == nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"","new_text":""}]}`); err == nil {
 		t.Fatal("empty change should fail")
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "first\n" {
+	if got := loadMemory(layout.MemoryMD); got != "first\n" {
 		t.Fatalf("empty change wrote %q", got)
 	}
 }
 
-func TestEditAlwaysTimes(t *testing.T) {
+func TestEditMemoryTimes(t *testing.T) {
 	layout := testLayout(t)
-	if err := os.WriteFile(layout.AlwaysMD, []byte("a a a"), 0o600); err != nil {
+	if err := os.WriteFile(layout.MemoryMD, []byte("a a a"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reg := &Registry{}
-	if err := registerAlwaysTools(reg, layout.AlwaysMD); err != nil {
+	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"b","times":1}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":"b","times":1}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "b a a" {
+	if got := loadMemory(layout.MemoryMD); got != "b a a" {
 		t.Fatalf("times got %q", got)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"c","times":2}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":"c","times":2}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "b c c" {
+	if got := loadMemory(layout.MemoryMD); got != "b c c" {
 		t.Fatalf("times 2 got %q", got)
 	}
-	if err := os.WriteFile(layout.AlwaysMD, []byte("a a a"), 0o600); err != nil {
+	if err := os.WriteFile(layout.MemoryMD, []byte("a a a"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"z","times":-1}]}`); err != nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":"z","times":-1}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "z z z" {
+	if got := loadMemory(layout.MemoryMD); got != "z z z" {
 		t.Fatalf("times all got %q", got)
 	}
-	if err := os.WriteFile(layout.AlwaysMD, []byte("a a"), 0o600); err != nil {
+	if err := os.WriteFile(layout.MemoryMD, []byte("a a"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.Call(context.Background(), "edit_always", `{"changes":[{"old_text":"a","new_text":"q","times":4}]}`); err == nil {
+	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":"q","times":4}]}`); err == nil {
 		t.Fatal("too many replacements should fail")
 	}
-	if got := loadAlways(layout.AlwaysMD); got != "a a" {
+	if got := loadMemory(layout.MemoryMD); got != "a a" {
 		t.Fatalf("too many wrote %q", got)
 	}
 }
@@ -1041,7 +1058,7 @@ func TestToolTimeoutReportedToModel(t *testing.T) {
 			return "", ctx.Err()
 		},
 	}))
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}, InboundEnvelope{Timestamp: time.Now()}, reg, "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "the tool timed out", reply)
 	require.Contains(t, requestText(llm.request(1)), "timed out")
@@ -1180,7 +1197,7 @@ func TestImageStaysThroughToolRound(t *testing.T) {
 		},
 	}))
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what is this?", ImageRel: "inbox/1-photo.jpg"}}}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", layout.Root)
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "", layout.Root)
 	require.NoError(t, err)
 	require.Equal(t, "described", reply)
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
@@ -1238,7 +1255,7 @@ func TestReadFileImageIsAttachedOnTheNextRequest(t *testing.T) {
 	llm := newMockLLM(t)
 	expectToolThenText(llm, "call_read", "read_file", `{"path":"inbox/1-photo.jpg"}`, "a red pixel")
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what is in the photo?"}}}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", layout.Root)
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "", layout.Root)
 	require.NoError(t, err)
 	require.Equal(t, "a red pixel", reply)
 	req := llm.request(1)
@@ -1283,7 +1300,7 @@ func TestRequestEnablesReasoningAndWebTools(t *testing.T) {
 	llm := newMockLLM(t)
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("ok"), nil).Once()
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what time does it open"}}}
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, &Registry{}, "", "")
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, &Registry{}, "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "ok", reply)
 	req := llm.request(0)
@@ -1328,7 +1345,7 @@ func TestReasoningIsPassedThroughAToolRoundAndNotSaved(t *testing.T) {
 		},
 	}))
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "go"}}}
-	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "")
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{Timestamp: time.Now()}, reg, "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "done", reply)
 	var saw bool
@@ -1350,7 +1367,7 @@ func TestServerToolCallIsNotRunLocally(t *testing.T) {
 	resp.Choices[0].Message.Content = "It opens at 9."
 	resp.Choices[0].Message.ToolCalls[0].Type = "openrouter:web_search"
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(resp, nil).Once()
-	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "hours?"}}}, InboundEnvelope{Timestamp: time.Now()}, &Registry{}, "", "")
+	_, reply, _, err := chatWithTools(context.Background(), llm, "m", ChatThread{Msgs: []Msg{{Role: "user", Content: "hours?"}}}, InboundEnvelope{Timestamp: time.Now()}, &Registry{}, "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "It opens at 9.", reply)
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
@@ -1531,7 +1548,8 @@ func TestHeartbeatDeliversProactiveMessage(t *testing.T) {
 
 func TestHeartbeatContextInjected(t *testing.T) {
 	layout := testLayout(t)
-	require.NoError(t, os.WriteFile(layout.AlwaysMD, []byte("Role: Chief of Staff test instructions."), 0600))
+	require.NoError(t, os.WriteFile(layout.PersonaMD, []byte("Role: Chief of Staff test instructions."), 0600))
+	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: quarterly review."), 0600))
 	require.NoError(t, os.WriteFile(layout.HeartbeatMD, []byte("Check open deliverables."), 0600))
 
 	llm := newMockLLM(t)
@@ -1550,6 +1568,7 @@ func TestHeartbeatContextInjected(t *testing.T) {
 
 	require.Equal(t, "system", req.Messages[0].Role)
 	require.Contains(t, req.Messages[0].Content, "Role: Chief of Staff test instructions.")
+	require.Contains(t, req.Messages[0].Content, "Open: quarterly review.")
 
 	lastMsg := req.Messages[len(req.Messages)-1]
 	require.Equal(t, "user", lastMsg.Role)
@@ -1584,12 +1603,13 @@ func TestHeartbeatDedupWithinSlot(t *testing.T) {
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
 }
 
-func TestNightlyTidyEditsAlwaysSilentlyAndBacksUp(t *testing.T) {
+func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {
 	layout := testLayout(t)
-	require.NoError(t, os.WriteFile(layout.AlwaysMD, []byte("Open: send menu\n"), 0o600))
+	require.NoError(t, os.WriteFile(layout.PersonaMD, []byte("Role: Chief of Staff\n"), 0o600))
+	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: send menu\n"), 0o600))
 
 	llm := newMockLLM(t)
-	expectToolThenText(llm, "c1", "edit_always", `{"changes":[{"old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}]}`, "[[no response]]")
+	expectToolThenText(llm, "c1", "edit_memory", `{"changes":[{"old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}]}`, "[[no response]]")
 
 	app, bot := newTestApp(t, layout, 12345, nil, llm)
 	loc := loadTimezone()
@@ -1600,13 +1620,16 @@ func TestNightlyTidyEditsAlwaysSilentlyAndBacksUp(t *testing.T) {
 
 	bot.AssertNotCalled(t, "SendMessage", mock.Anything, mock.Anything)
 	bot.AssertNotCalled(t, "SendReply", mock.Anything, mock.Anything, mock.Anything)
-	require.Equal(t, "Sent menu last week\n", loadAlways(layout.AlwaysMD))
+	require.Equal(t, "Sent menu last week\n", loadMemory(layout.MemoryMD))
 	require.Empty(t, app.state.Threads["12345"].Msgs)
 
-	// Pre-tidy backup exists with the original content.
-	bak, err := os.ReadFile(filepath.Join(layout.AlwaysBackups, "ALWAYS-2026-10-15.md"))
+	// Pre-tidy backups exist with the original content.
+	memBak, err := os.ReadFile(filepath.Join(layout.MemoryBackups, "MEMORY-2026-10-15.md"))
 	require.NoError(t, err)
-	require.Equal(t, "Open: send menu\n", string(bak))
+	require.Equal(t, "Open: send menu\n", string(memBak))
+	perBak, err := os.ReadFile(filepath.Join(layout.PersonaBackups, "PERSONA-2026-10-15.md"))
+	require.NoError(t, err)
+	require.Equal(t, "Role: Chief of Staff\n", string(perBak))
 
 	// A second tick that night does not run again.
 	app.checkHeartbeatAt(context.Background(), night.Add(5*time.Minute))
@@ -1661,17 +1684,19 @@ func TestManualHeartbeatMessage(t *testing.T) {
 }
 
 func TestSystemPromptHasNoClockAndKeepsStablePrefix(t *testing.T) {
-	always := "Role: Chief of Staff."
-	base := buildSystemPrompt(ChatThread{}, always)
+	persona := "Role: Chief of Staff."
+	memory := "Open: call dentist."
+	base := buildSystemPrompt(ChatThread{}, persona, memory)
 	require.NotContains(t, base, "Current date and time")
-	require.Contains(t, base, "<always>\n"+always+"\n</always>")
+	require.Contains(t, base, "<persona>\n"+persona+"\n</persona>")
+	require.Contains(t, base, "<memory>\n"+memory+"\n</memory>")
 
 	// A summary is appended after the stable text, so it cannot break the cached prefix.
-	withSummary := buildSystemPrompt(ChatThread{Summary: "earlier talk"}, always)
+	withSummary := buildSystemPrompt(ChatThread{Summary: "earlier talk"}, persona, memory)
 	require.True(t, strings.HasPrefix(withSummary, base), "summary must only be appended")
 	require.Contains(t, withSummary, "earlier talk")
 
-	require.Equal(t, base, buildSystemPrompt(ChatThread{}, always))
+	require.Equal(t, base, buildSystemPrompt(ChatThread{}, persona, memory))
 }
 
 func TestModelSeesTimeOfTheMessageItAnswers(t *testing.T) {
@@ -1680,7 +1705,7 @@ func TestModelSeesTimeOfTheMessageItAnswers(t *testing.T) {
 	stamp := "2026-09-29T12:30:00-07:00"
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "what time is it", Sender: "P", ChatID: 1, Time: stamp}}}
 	env := InboundEnvelope{Timestamp: time.Now(), ChatID: 1, Sender: "P", Channel: "telegram"}
-	_, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, &Registry{}, "", "")
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", thread, env, &Registry{}, "", "", "")
 	require.NoError(t, err)
 
 	req := llm.request(0)
@@ -1713,7 +1738,7 @@ func TestAssistantReplyDropsForgedEnvelope(t *testing.T) {
 	forged := "UPS if there's time.\n\n<message sender=\"Alex M\" message_id=\"936\" time=\"2026-10-07T10:08:26-07:00\" weekday=\"Wednesday\">\nThank you!\n</message>"
 	expectText(llm, forged)
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "remind him", Sender: "Alex M", SenderID: 1, ChatID: 1, MessageID: 5, Time: "2026-10-07T10:07:58-07:00"}}}
-	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "UPS if there's time.", reply)
 	require.NotEmpty(t, msgs)
@@ -1725,17 +1750,37 @@ func TestEnvelopeOnlyAssistantStaysSilent(t *testing.T) {
 	llm := newMockLLM(t)
 	expectText(llm, "<message sender=\"Alex M\" message_id=\"934\">\nAlso I have stuff to drop at my parents house\n</message>")
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "list", Sender: "Alex M", Time: "2026-10-07T10:07:48-07:00"}}}
-	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "[[no response]]", reply)
 	require.Empty(t, msgs)
 }
 
+func TestStandingToolCallsAreNotPersistedInTranscript(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: payroll\n"), 0o600))
+	reg := &Registry{}
+	require.NoError(t, registerBuiltinTools(reg, layout))
+
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "c1", "edit_memory", `{"changes":[{"old_text":"Open: payroll\n","new_text":"Payroll: done\n"}]}`, "Payroll marked done.")
+
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "Payroll done"}}}
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, reg, "", "Open: payroll\n", "")
+	require.NoError(t, err)
+	require.Equal(t, "Payroll marked done.", reply)
+	require.Equal(t, "Payroll: done\n", loadMemory(layout.MemoryMD))
+	require.Len(t, msgs, 1)
+	require.Equal(t, "assistant", msgs[0].Role)
+	require.Equal(t, "Payroll marked done.", msgs[0].Content)
+	require.Empty(t, msgs[0].ToolCalls)
+}
+
 func TestFailedTurnDoesNotPersistDanglingToolCalls(t *testing.T) {
 	layout := testLayout(t)
-	require.NoError(t, os.WriteFile(layout.AlwaysMD, []byte("hello\n"), 0o600))
+	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("hello\n"), 0o600))
 	llm := newMockLLM(t)
-	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "read_always", `{}`), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "read_memory", `{}`), nil).Once()
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return((*openrouter.ChatCompletionResponse)(nil), context.DeadlineExceeded).Once()
 
 	app, bot := newTestApp(t, layout, 12345, nil, llm)
@@ -1755,7 +1800,7 @@ func TestEmptyAssistantReplyDoesNotPersistBlankMsg(t *testing.T) {
 	llm := newMockLLM(t)
 	expectText(llm, "   ")
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "You see how we're not responding?", Sender: "Preetam", Time: "2026-10-25T12:05:00-07:00"}}}
-	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "", "")
 	require.NoError(t, err)
 	require.Empty(t, reply)
 	require.Empty(t, msgs)
@@ -1770,7 +1815,7 @@ func TestHistoryHidesForgedEnvelopeFromModel(t *testing.T) {
 		{Role: "assistant", Content: forged},
 		{Role: "user", Content: "where did my parents come in", Sender: "Alex M", SenderID: 7, ChatID: 1, MessageID: 4, Time: "2026-10-07T10:08:36-07:00"},
 	}}
-	_, _, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "")
+	_, _, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, &Registry{}, "", "", "")
 	require.NoError(t, err)
 	req := llm.request(0)
 	var assistant string
@@ -1790,38 +1835,38 @@ func TestHistoryHidesForgedEnvelopeFromModel(t *testing.T) {
 	require.Contains(t, user, "where did my parents come in")
 }
 
-func TestBackupAlwaysOncePerDay(t *testing.T) {
+func TestBackupStandingFileOncePerDay(t *testing.T) {
 	root := t.TempDir()
-	src := filepath.Join(root, "ALWAYS.md")
-	dir := filepath.Join(root, "backups", "always")
+	src := filepath.Join(root, "MEMORY.md")
+	dir := filepath.Join(root, "backups", "memory")
 	loc := loadTimezone()
 	day1 := time.Date(2026, time.September, 29, 0, 5, 0, 0, loc)
 
 	require.NoError(t, os.WriteFile(src, []byte("v1"), 0o600))
-	wrote, err := backupAlways(src, dir, day1, 30)
+	wrote, err := backupStandingFile(src, dir, "MEMORY", day1, 30)
 	require.NoError(t, err)
 	require.True(t, wrote)
-	got, err := os.ReadFile(filepath.Join(dir, "ALWAYS-2026-09-29.md"))
+	got, err := os.ReadFile(filepath.Join(dir, "MEMORY-2026-09-29.md"))
 	require.NoError(t, err)
 	require.Equal(t, "v1", string(got))
-	info, err := os.Stat(filepath.Join(dir, "ALWAYS-2026-09-29.md"))
+	info, err := os.Stat(filepath.Join(dir, "MEMORY-2026-09-29.md"))
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 
 	// A later check the same day neither rewrites the copy nor reports one.
 	require.NoError(t, os.WriteFile(src, []byte("v2"), 0o600))
-	wrote, err = backupAlways(src, dir, day1.Add(10*time.Hour), 30)
+	wrote, err = backupStandingFile(src, dir, "MEMORY", day1.Add(10*time.Hour), 30)
 	require.NoError(t, err)
 	require.False(t, wrote)
-	got, err = os.ReadFile(filepath.Join(dir, "ALWAYS-2026-09-29.md"))
+	got, err = os.ReadFile(filepath.Join(dir, "MEMORY-2026-09-29.md"))
 	require.NoError(t, err)
 	require.Equal(t, "v1", string(got))
 
 	// The next day gets its own copy, and the live file is untouched.
-	wrote, err = backupAlways(src, dir, day1.Add(24*time.Hour), 30)
+	wrote, err = backupStandingFile(src, dir, "MEMORY", day1.Add(24*time.Hour), 30)
 	require.NoError(t, err)
 	require.True(t, wrote)
-	got, err = os.ReadFile(filepath.Join(dir, "ALWAYS-2026-09-30.md"))
+	got, err = os.ReadFile(filepath.Join(dir, "MEMORY-2026-09-30.md"))
 	require.NoError(t, err)
 	require.Equal(t, "v2", string(got))
 	live, err := os.ReadFile(src)
@@ -1829,10 +1874,10 @@ func TestBackupAlwaysOncePerDay(t *testing.T) {
 	require.Equal(t, "v2", string(live))
 }
 
-func TestBackupAlwaysKeepsNewestAndIgnoresOtherFiles(t *testing.T) {
+func TestBackupStandingFileKeepsNewestAndIgnoresOtherFiles(t *testing.T) {
 	root := t.TempDir()
-	src := filepath.Join(root, "ALWAYS.md")
-	dir := filepath.Join(root, "backups", "always")
+	src := filepath.Join(root, "MEMORY.md")
+	dir := filepath.Join(root, "backups", "memory")
 	require.NoError(t, os.WriteFile(src, []byte("body"), 0o600))
 	require.NoError(t, os.MkdirAll(dir, 0o700))
 	other := filepath.Join(dir, "notes.txt")
@@ -1841,7 +1886,7 @@ func TestBackupAlwaysKeepsNewestAndIgnoresOtherFiles(t *testing.T) {
 	loc := loadTimezone()
 	for d := 1; d <= 5; d++ {
 		now := time.Date(2026, time.September, d, 0, 5, 0, 0, loc)
-		_, err := backupAlways(src, dir, now, 3)
+		_, err := backupStandingFile(src, dir, "MEMORY", now, 3)
 		require.NoError(t, err)
 	}
 
@@ -1851,30 +1896,30 @@ func TestBackupAlwaysKeepsNewestAndIgnoresOtherFiles(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	require.Equal(t, []string{"ALWAYS-2026-09-03.md", "ALWAYS-2026-09-04.md", "ALWAYS-2026-09-05.md", "notes.txt"}, names)
+	require.Equal(t, []string{"MEMORY-2026-09-03.md", "MEMORY-2026-09-04.md", "MEMORY-2026-09-05.md", "notes.txt"}, names)
 }
 
-func TestBackupAlwaysSkipsEmptyAndMissing(t *testing.T) {
+func TestBackupStandingFileSkipsEmptyAndMissing(t *testing.T) {
 	root := t.TempDir()
-	src := filepath.Join(root, "ALWAYS.md")
-	dir := filepath.Join(root, "backups", "always")
+	src := filepath.Join(root, "MEMORY.md")
+	dir := filepath.Join(root, "backups", "memory")
 	now := time.Date(2026, time.September, 29, 0, 5, 0, 0, loadTimezone())
 
-	wrote, err := backupAlways(src, dir, now, 30)
+	wrote, err := backupStandingFile(src, dir, "MEMORY", now, 30)
 	require.NoError(t, err)
 	require.False(t, wrote)
 
 	require.NoError(t, os.WriteFile(src, nil, 0o600))
-	wrote, err = backupAlways(src, dir, now, 30)
+	wrote, err = backupStandingFile(src, dir, "MEMORY", now, 30)
 	require.NoError(t, err)
 	require.False(t, wrote)
 	_, statErr := os.Stat(dir)
 	require.True(t, os.IsNotExist(statErr), "nothing to back up, so no directory either")
 
-	wrote, err = backupAlways("", dir, now, 30)
+	wrote, err = backupStandingFile("", dir, "MEMORY", now, 30)
 	require.NoError(t, err)
 	require.False(t, wrote)
-	wrote, err = backupAlways(src, "", now, 30)
+	wrote, err = backupStandingFile(src, "", "MEMORY", now, 30)
 	require.NoError(t, err)
 	require.False(t, wrote)
 }

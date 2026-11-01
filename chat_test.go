@@ -18,7 +18,7 @@ func toolCall(id, name string) openrouter.ToolCall {
 func TestFindFirstCompressibleToolBlockSingleRound(t *testing.T) {
 	msgs := []Msg{
 		{Role: "user", Content: "hi"},
-		{Role: "assistant", Content: "", ToolCalls: []openrouter.ToolCall{toolCall("call_1", "read_always")}},
+		{Role: "assistant", Content: "", ToolCalls: []openrouter.ToolCall{toolCall("call_1", "read_file")}},
 		{Role: "tool", ToolCallID: "call_1", Content: "ok"},
 		{Role: "assistant", Content: "done"},
 	}
@@ -31,9 +31,9 @@ func TestFindFirstCompressibleToolBlockSingleRound(t *testing.T) {
 func TestFindFirstCompressibleToolBlockMultiRound(t *testing.T) {
 	msgs := []Msg{
 		{Role: "user", Content: "go"},
-		{Role: "assistant", Content: "", ToolCalls: []openrouter.ToolCall{toolCall("a", "read_always")}},
+		{Role: "assistant", Content: "", ToolCalls: []openrouter.ToolCall{toolCall("a", "read_file")}},
 		{Role: "tool", ToolCallID: "a", Content: "1"},
-		{Role: "assistant", Content: "", ToolCalls: []openrouter.ToolCall{toolCall("b", "search_memories")}},
+		{Role: "assistant", Content: "", ToolCalls: []openrouter.ToolCall{toolCall("b", "send_file")}},
 		{Role: "tool", ToolCallID: "b", Content: "2"},
 		{Role: "assistant", Content: "final"},
 	}

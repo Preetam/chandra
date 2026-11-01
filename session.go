@@ -410,7 +410,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	sink := &FileSink{}
 	turnCtx = WithFileSink(turnCtx, sink)
-	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, loadAlways(a.layout.AlwaysMD))
+	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
 	// A turn that did not finish must not leave a confirmable action behind.
 	if err != nil || ctx.Err() != nil {
 		pending = nil

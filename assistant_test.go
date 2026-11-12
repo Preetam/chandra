@@ -1489,6 +1489,9 @@ func TestHeartbeatHourSchedule(t *testing.T) {
 	require.False(t, isHeartbeatSlot(18, 0))
 	require.False(t, isHeartbeatSlot(19, 15))
 	require.True(t, isHeartbeatSlot(19, 30))
+	require.True(t, isHeartbeatSlot(23, 0))
+	require.True(t, isHeartbeatSlot(23, 29))
+	require.False(t, isHeartbeatSlot(23, 30))
 	require.False(t, isNightlyTidySlot(23, 0))
 	require.True(t, isNightlyTidySlot(23, 30))
 }
@@ -1601,6 +1604,30 @@ func TestHeartbeatDedupWithinSlot(t *testing.T) {
 	app.checkHeartbeatAt(context.Background(), ptTime3)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
+}
+
+func TestElevenPMHeartbeatFollowsEvening(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, ensureHeartbeatMarkdown(layout.HeartbeatMD))
+
+	llm := newMockLLM(t)
+	expectText(llm, "[[no response]]")
+	expectText(llm, "[[no response]]")
+
+	app, _ := newTestApp(t, layout, 12345, nil, llm)
+	loc := loadTimezone()
+	evening := time.Date(2026, time.September, 27, 19, 30, 0, 0, loc)
+	night := time.Date(2026, time.September, 27, 23, 0, 0, 0, loc)
+
+	app.checkHeartbeatAt(context.Background(), evening)
+	app.wg.Wait()
+	app.checkHeartbeatAt(context.Background(), night)
+	app.wg.Wait()
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
+
+	app.checkHeartbeatAt(context.Background(), night.Add(10*time.Minute))
+	app.wg.Wait()
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
 }
 
 func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {

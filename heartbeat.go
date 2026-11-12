@@ -16,7 +16,7 @@ const (
 
 const defaultHeartbeatMarkdown = `# Heartbeat checklist
 
-Periodic reviews occur at 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM PT.
+Periodic reviews occur at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT.
 Your role is chief of staff: keep the bar high for interrupting. Silence is the default.
 
 ## Checkpoints
@@ -24,6 +24,7 @@ Your role is chief of staff: keep the bar high for interrupting. Silence is the 
 - **12:00 PT (Midday):** Check if any morning thread or errand needs a follow-up or unblocking.
 - **15:00 PT (Afternoon):** Check progress on key tracks, afternoon pickups, or pending decisions before end of workday.
 - **19:30 PT (Evening):** Flag unresolved items, car-load/packing prep for tonight, or loose ends for tomorrow.
+- **23:00 PT (Night):** One last look before bed. Tomorrow's first commitment, and anything that has to happen tonight. Do not repeat the 7:30 PM list.
 
 ## Guidance
 - Verify against recent chat messages so you never nag about something already completed or already raised today.
@@ -55,14 +56,17 @@ func loadHeartbeat(path string) string {
 	return string(b)
 }
 
-// isHeartbeatSlot returns true for the 4 daytime checkpoints in PT:
-// 7:30 AM, 12:00 PM, 3:00 PM, and 7:30 PM.
+// isHeartbeatSlot returns true for the checkpoints in PT:
+// 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM.
+// 11:00 stays before 11:30 so it does not collide with the nightly tidy.
 func isHeartbeatSlot(hour, min int) bool {
 	switch hour {
 	case 7, 19:
 		return min >= 30
 	case 12, 15:
 		return true
+	case 23:
+		return min < 30
 	default:
 		return false
 	}

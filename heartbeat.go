@@ -87,11 +87,11 @@ Current time: %s
 </heartbeat>
 
 Review <persona>, <memory>, the recent conversation, and the heartbeat checklist above as Chief of Staff:
-1. Look ahead across today and the next 48–72 hours for deadlines, appointments, prep steps that must happen before an event, and unresolved blockers.
-2. Check recent messages first: never repeat an item you already raised today, and if earlier heartbeats went unanswered, do not keep nudging the same open loop unless a deadline is imminently closing.
-3. Never use a heartbeat just to teach a standalone vocabulary word or make filler remarks—weave language naturally into real replies only.
-4. Do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 11:30 PM nightly pass.
-5. Silence is the strong default. If nothing genuinely new and time-critical needs attention right now, reply strictly with [[no response]].`, timeStr, heartbeat)
+1. Think 3–10 steps ahead across multiple horizons (today, next 7 days, 2–4 weeks, and 1–6 month deadlines): work backward from trips, appointments, expirations (FSA, leases, cancellations), and holidays to spot unstated prerequisites—gear at destination, shipping/booking lead times, childcare/payroll shifts, and schedule collisions—before they become last-minute scrambles.
+2. Only surface what adds real leverage right now—an unaddressed dependency whose lead-time window is opening/closing, a non-obvious collision, or a concrete run-of-show when the day warrants it. Do not state things they obviously know unless there is a timing trap or missing link attached.
+3. Check recent messages first: never repeat an item you already raised today, and if earlier heartbeats went unanswered, stay silent unless an imminent deadline is about to slip.
+4. Never use a heartbeat for small talk or standalone vocabulary words, and do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 11:30 PM nightly pass.
+5. Silence is the strong default. If nothing genuinely high-leverage and timely needs attention right now, reply strictly with [[no response]].`, timeStr, heartbeat)
 }
 
 func buildHeartbeatTranscriptMarker(now time.Time) string {
@@ -100,14 +100,14 @@ func buildHeartbeatTranscriptMarker(now time.Time) string {
 
 func buildNightlyTidyPrompt(now time.Time) string {
 	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
-	return fmt.Sprintf(`[Nightly memory consolidation]
+	return fmt.Sprintf(`[Nightly memory consolidation & lookahead]
 Current time: %s
 
-This is your silent nightly pass ("sleep") to organize and tighten MEMORY.md before tomorrow's 7:30 AM check-in. Do not send a user-facing message, and do not touch PERSONA.md.
-1. Reconcile with recent conversation: check the recent messages in this chat against <memory>. If anything was completed, sent, decided, or updated in chat but still appears as open or outdated in MEMORY.md, update every place that mentions it so you never nag on stale state.
-2. Deduplicate and consolidate: if the same event, list, or task is split or repeated across multiple sections, merge it cleanly into one authoritative place.
-3. Prune dead weight and keep it token-efficient: remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep bullets terse and scannable.
-4. Use edit_memory to apply any needed cleanups, then reply strictly with [[no response]].`, timeStr)
+This is your silent nightly pass ("sleep") to organize MEMORY.md and think 3–10 steps ahead before tomorrow's 7:30 AM check-in. Do not send a user-facing message, and do not touch PERSONA.md.
+1. Reconcile with recent conversation: check recent messages against <memory>. Update anything completed, decided, or changed everywhere it appears so stale state never triggers false reminders.
+2. Pre-compute 3–10 step lookahead: scan upcoming trips, appointments, holidays, and deadlines over the next 1–8 weeks. Identify any unaddressed critical-path dependencies (booking/shipping lead times, destination gear like car seats/cribs/supplies, childcare/holiday coverage, expiring funds or notice windows) and note the concrete action + target date tersely in MEMORY.md so morning check-ins catch them ahead of time.
+3. Deduplicate and prune dead weight: merge repeated items into one place, and remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep bullets terse and token-efficient.
+4. Use edit_memory to apply cleanups and lookahead notes, then reply strictly with [[no response]].`, timeStr)
 }
 
 func (a *app) runHeartbeatLoop(ctx context.Context) {

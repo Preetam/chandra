@@ -869,8 +869,8 @@ func TestPersonaAndMemoryLoadedAndReplaced(t *testing.T) {
 	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
 		t.Fatal(err)
 	}
-	prompt := buildSystemPrompt(ChatThread{}, loadPersona(layout.PersonaMD), loadMemory(layout.MemoryMD))
-	if !strings.Contains(prompt, "<persona>\nbe brief\n</persona>") || !strings.Contains(prompt, "<memory>\nbuy milk\n</memory>") {
+	prompt := buildSystemPrompt(ChatThread{}, loadPersona(layout.PersonaMD))
+	if !strings.Contains(prompt, "<persona>\nbe brief\n</persona>") || strings.Contains(prompt, "<memory>\n") || strings.Contains(prompt, "buy milk") {
 		t.Fatal(prompt)
 	}
 	if _, err := reg.Call(context.Background(), "edit_persona", `{"changes":[{"old_text":"be brief","new_text":"prefer lists"}]}`); err != nil {
@@ -1646,7 +1646,13 @@ func TestHeartbeatContextInjected(t *testing.T) {
 
 	require.Equal(t, "system", req.Messages[0].Role)
 	require.Contains(t, req.Messages[0].Content, "Role: Chief of Staff test instructions.")
-	require.Contains(t, req.Messages[0].Content, "Open: quarterly review.")
+	require.NotContains(t, req.Messages[0].Content, "Open: quarterly review.")
+	require.NotContains(t, req.Messages[0].Content, "<memory>\n")
+
+	mem := req.Messages[len(req.Messages)-2]
+	require.Equal(t, "user", mem.Role)
+	require.Contains(t, mem.Content, "<memory>\nOpen: quarterly review.\n</memory>")
+	require.NotContains(t, mem.Content, "<message")
 
 	lastMsg := req.Messages[len(req.Messages)-1]
 	require.Equal(t, "user", lastMsg.Role)
@@ -1817,18 +1823,61 @@ func TestManualHeartbeatMessage(t *testing.T) {
 
 func TestSystemPromptHasNoClockAndKeepsStablePrefix(t *testing.T) {
 	persona := "Role: Chief of Staff."
-	memory := "Open: call dentist."
-	base := buildSystemPrompt(ChatThread{}, persona, memory)
+	base := buildSystemPrompt(ChatThread{}, persona)
 	require.NotContains(t, base, "Current date and time")
 	require.Contains(t, base, "<persona>\n"+persona+"\n</persona>")
-	require.Contains(t, base, "<memory>\n"+memory+"\n</memory>")
+	require.NotContains(t, base, "<memory>\n")
 
 	// A summary is appended after the stable text, so it cannot break the cached prefix.
-	withSummary := buildSystemPrompt(ChatThread{Summary: "earlier talk"}, persona, memory)
+	withSummary := buildSystemPrompt(ChatThread{Summary: "earlier talk"}, persona)
 	require.True(t, strings.HasPrefix(withSummary, base), "summary must only be appended")
 	require.Contains(t, withSummary, "earlier talk")
 
-	require.Equal(t, base, buildSystemPrompt(ChatThread{}, persona, memory))
+	require.Equal(t, base, buildSystemPrompt(ChatThread{}, persona))
+}
+
+func TestMemorySitsAfterTranscriptBeforeLatestUser(t *testing.T) {
+	persona := "Role: Chief of Staff."
+	memory := "Open: call dentist."
+	thread := ChatThread{Msgs: []Msg{
+		{Role: "user", Content: "earlier", Sender: "P"},
+		{Role: "assistant", Content: "noted"},
+		{Role: "user", Content: "what's open", Sender: "P"},
+	}}
+	sys := buildSystemPrompt(thread, persona)
+	first := assembleTurnMessages(sys, memory, thread.Msgs, "", 0, len(thread.Msgs))
+	require.Equal(t, "system", first[0].Role)
+	require.Contains(t, first[0].Content, "<persona>\n"+persona+"\n</persona>")
+	require.NotContains(t, first[0].Content, memory)
+	require.Equal(t, []string{"system", "user", "assistant", "user", "user"}, rolesOf(first))
+	require.Contains(t, first[1].Content, "earlier")
+	require.Equal(t, "noted", first[2].Content)
+	require.Equal(t, "<memory>\n"+memory+"\n</memory>", first[3].Content)
+	require.Contains(t, first[4].Content, "what's open")
+	require.Contains(t, first[4].Content, "<message")
+
+	// A memory edit changes the memory message only. The transcript before it,
+	// and the user message after it, stay byte-for-byte.
+	edited := "Open: dentist booked."
+	second := assembleTurnMessages(sys, edited, thread.Msgs, "", 0, len(thread.Msgs))
+	require.Equal(t, first[:3], second[:3])
+	require.Equal(t, "<memory>\n"+edited+"\n</memory>", second[3].Content)
+	require.Equal(t, first[4], second[4])
+
+	// Tool rounds append after the user message, so the memory slot does not move.
+	withTool := append(append([]Msg{}, thread.Msgs...), Msg{Role: "assistant", Content: "looking"})
+	third := assembleTurnMessages(sys, memory, withTool, "", 0, len(thread.Msgs))
+	require.Equal(t, first, third[:len(first)])
+	require.Equal(t, "assistant", third[len(third)-1].Role)
+	require.Equal(t, "looking", third[len(third)-1].Content)
+}
+
+func rolesOf(msgs []openrouter.Message) []string {
+	out := make([]string, len(msgs))
+	for i, m := range msgs {
+		out[i] = m.Role
+	}
+	return out
 }
 
 func TestModelSeesTimeOfTheMessageItAnswers(t *testing.T) {

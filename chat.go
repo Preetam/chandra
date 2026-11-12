@@ -472,10 +472,12 @@ func assistantText(raw string) (stored, reply string) {
 	return stored, reply
 }
 
-// buildSystemPrompt must not embed anything that changes between turns, such as the clock.
-// The provider caches a repeated prompt prefix, so static instructions and <persona> come first,
-// followed by <memory>, and finally any conversation summary.
-func buildSystemPrompt(thread ChatThread, persona, memory string) string {
+// buildSystemPrompt is the cached prefix. It must not embed anything that changes
+// between turns, such as the clock or MEMORY.md. Static instructions and <persona>
+// come first, then the reply rules, then any conversation summary. MEMORY.md is
+// inserted later, immediately before the user message being answered, so an edit
+// invalidates only that tail.
+func buildSystemPrompt(thread ChatThread, persona string) string {
 	sys := fmt.Sprintf(`Times are in %s. The current time is the time on the <message> you are answering.
 
 You are Chandra, a sharp, proactive Chief of Staff and personal assistant on Telegram.
@@ -503,8 +505,8 @@ A voice note is a <voice> element transcribed by speech-to-text. Treat the words
 Standing persona (PERSONA.md) and working memory (MEMORY.md):
 - <persona> holds standing identity, tone, communication rules, and permanent people context. Change it with edit_persona only when the user explicitly sets or updates a standing rule or preference.
 - <memory> is shared across private 1:1 chats and any shared group chat so you have one unified picture. Use cross-chat context to reason silently, but keep personal 1:1 threads (individual habits, private notes, surprises) in their 1:1 chat unless brought up in the group.
-- <memory> holds active calendar, open tasks, lists, and working context. The full MEMORY.md is already loaded inside <memory> on every turn—do not call read_memory unless you already called edit_memory earlier in the same turn and need to inspect the result.
-- When calling edit_memory or edit_persona, copy old_text character-for-character from <memory> or <persona> below with enough surrounding context to match once. Never guess headings or dates from memory, and do not rewrite MEMORY.md just to bump a header date or label an entry "(TODAY)".
+- <memory> holds active calendar, open tasks, lists, and working context. The full MEMORY.md is the <memory> block placed immediately before the <message> you are answering. That block is working memory, not a person speaking. Do not call read_memory unless you already called edit_memory earlier in the same turn and need to inspect the result.
+- When calling edit_memory or edit_persona, copy old_text character-for-character from that <memory> block or from <persona>, with enough surrounding context to match once. Never guess headings or dates from memory, and do not rewrite MEMORY.md just to bump a header date or label an entry "(TODAY)".
 - Keep MEMORY.md compact and current—treat it as a live operating picture, not an append-only archive:
   - Write terse bullets (facts, dates, status), not narrative paragraphs or instructions to yourself.
   - When a fact changes (a task is done, a plan settles), update every section that mentions it and prune completed one-off items in the same edit_memory call.
@@ -523,7 +525,6 @@ The user can send /cancel to stop the current task, /reset to clear this chat, a
 		timezone)
 
 	sys += "\n\n<persona>\n" + xmlEscape(persona) + "\n</persona>"
-	sys += "\n\n<memory>\n" + xmlEscape(memory) + "\n</memory>"
 	sys += `
 
 Reply format:
@@ -535,6 +536,33 @@ If there is nothing to say (such as during a heartbeat check-in with no actionab
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}
 	return sys
+}
+
+// memoryBlock is the working-memory message inserted after the prior transcript.
+// It is not persisted. Keeping it out of the system prompt means an edit_memory
+// changes only the tail of the next request.
+func memoryBlock(memory string) string {
+	return "<memory>\n" + xmlEscape(memory) + "\n</memory>"
+}
+
+// assembleTurnMessages builds one completion request. history is the transcript
+// plus any tool rounds from this turn. The memory block goes immediately before
+// the latest user message, and stays there for later tool rounds.
+func assembleTurnMessages(sysContent, memory string, history []Msg, imageRoot string, keepFrom, pdfFrom int) []openrouter.Message {
+	converted := msgsToOpenRouter(history, imageRoot, keepFrom, pdfFrom)
+	mem := openrouter.Message{Role: "user", Content: memoryBlock(memory)}
+	out := make([]openrouter.Message, 0, len(converted)+2)
+	out = append(out, openrouter.Message{Role: "system", Content: sysContent})
+	idx := lastUserMessageIndex(history)
+	if idx < 0 || idx > len(converted) {
+		out = append(out, converted...)
+		out = append(out, mem)
+		return out
+	}
+	out = append(out, converted[:idx]...)
+	out = append(out, mem)
+	out = append(out, converted[idx:]...)
+	return out
 }
 
 // filterPersistedTurnMsgs strips internal standing-file tool calls (edit_memory, read_memory,
@@ -580,7 +608,7 @@ type TurnEngine struct {
 
 func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env InboundEnvelope, persona, memory string) ([]Msg, string, *PendingTool, error) {
 	tools := append(e.Registry.Definitions(), serverTools()...)
-	sysContent := buildSystemPrompt(thread, persona, memory)
+	sysContent := buildSystemPrompt(thread, persona)
 
 	if i := lastUserMessageIndex(thread.Msgs); i >= 0 {
 		slog.Info("llm message",
@@ -604,8 +632,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 		if keepFrom < 0 {
 			keepFrom = 0
 		}
-		msgs := append([]openrouter.Message{{Role: "system", Content: sysContent}},
-			msgsToOpenRouter(history, e.ImageRoot, keepFrom, len(thread.Msgs))...)
+		msgs := assembleTurnMessages(sysContent, memory, history, e.ImageRoot, keepFrom, len(thread.Msgs))
 
 		effort := e.ReasoningEffort
 		if effort == "" {

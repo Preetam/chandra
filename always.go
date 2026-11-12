@@ -174,7 +174,7 @@ func registerMemoryTools(r *Registry, personaPath, memoryPath string) error {
 
 	if err := r.Register(Tool{
 		Name:        "read_memory",
-		Description: "Read MEMORY.md. The full file is already in <memory> in the system prompt at the start of every turn, so only call this after an edit_memory in the same turn.",
+		Description: "Read MEMORY.md. The full file is already in the <memory> block immediately before the message being answered, so only call this after an edit_memory in the same turn.",
 		Parameters:  optionalProps(),
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			if err := ctx.Err(); err != nil {
@@ -192,7 +192,7 @@ func registerMemoryTools(r *Registry, personaPath, memoryPath string) error {
 
 	if err := r.Register(Tool{
 		Name: "edit_memory",
-		Description: "Change MEMORY.md. Copy old_text verbatim from the <memory> block in the system prompt—never guess from memory. " +
+		Description: "Change MEMORY.md. Copy old_text verbatim from the <memory> block immediately before the message being answered—never guess from memory. " +
 			"old_text must appear once unless times is set. " +
 			"times is how many matches to replace from the start. -1 replaces every match. " +
 			"An empty new_text removes the passage. An empty old_text appends new_text, including on an empty file. " +

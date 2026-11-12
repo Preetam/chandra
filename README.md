@@ -16,7 +16,7 @@ Personal Telegram assistant in a single Go binary. It keeps a conversation per c
 
 At 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `PERSONA.md`, `MEMORY.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first ID in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat. At 2:30 AM PT it runs a silent consolidation pass over every chat to reconcile `MEMORY.md` with the day and prune stale items. A message sent during that pass is answered immediately.
 
-The system prompt has no clock, and static instructions + `<persona>` come first so the provider caches the prefix across turns.
+The system prompt has no clock. Static instructions and `<persona>` are the cached prefix. `<memory>` is inserted after the prior transcript, immediately before the message being answered, so editing it does not bust that prefix.
 
 Built-in tools are `read_file` and `send_file` (paths relative to the data directory), plus `read_memory`, `edit_memory`, `read_persona`, and `edit_persona`. `read_file` returns text, and attaches a JPEG, PNG, GIF, or PDF for the model to see. The model can also search the web and open a page via OpenRouter server tools, with per-turn search and fetch budgets. Add another capability by registering a `Tool` in `tools.go`.
 

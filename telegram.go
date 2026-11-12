@@ -65,7 +65,16 @@ type Message struct {
 	Caption        string      `json:"caption,omitempty"`
 	Photo          []PhotoSize `json:"photo,omitempty"`
 	Document       *Document   `json:"document,omitempty"`
+	Voice          *Voice      `json:"voice,omitempty"`
 	ReplyToMessage *Message    `json:"reply_to_message,omitempty"`
+}
+
+// Voice is a Telegram voice note. The file is Ogg/Opus.
+type Voice struct {
+	FileID   string `json:"file_id"`
+	Duration int    `json:"duration,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
 }
 
 type PhotoSize struct {

@@ -1,7 +1,12 @@
 package openrouter
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -129,5 +134,44 @@ func TestServerToolOmitsFunction(t *testing.T) {
 	}
 	if !strings.Contains(string(out), `"type":"openrouter:web_search"`) || !strings.Contains(string(out), `"enabled":true`) || !strings.Contains(string(out), `"effort":"high"`) {
 		t.Fatalf("%s", out)
+	}
+}
+
+func TestTranscribePostsOggToWhisperTurbo(t *testing.T) {
+	var got transcriptionRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/audio/transcriptions" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("auth %s", r.Header.Get("Authorization"))
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, `{"text":" pick up coffee beans "}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := &Client{APIKey: "test-key", BaseURL: srv.URL, HTTPClient: srv.Client()}
+	text, err := c.Transcribe(context.Background(), []byte("OggS-audio"), "ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != "pick up coffee beans" {
+		t.Fatalf("text %q", text)
+	}
+	if got.Model != WhisperTurbo {
+		t.Fatalf("model %s", got.Model)
+	}
+	if got.InputAudio.Format != "ogg" {
+		t.Fatalf("format %s", got.InputAudio.Format)
+	}
+	raw, err := base64.StdEncoding.DecodeString(got.InputAudio.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "OggS-audio" {
+		t.Fatalf("audio %q", raw)
 	}
 }

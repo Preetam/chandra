@@ -9,7 +9,7 @@ Personal Telegram assistant in a single Go binary. It keeps a conversation per c
   - `PERSONA.md` (`<persona>`) holds standing identity, voice, communication preferences, and people context. `read_persona` and `edit_persona` read and update it when you change a standing rule.
   - `MEMORY.md` (`<memory>`) holds active calendar entries, open tasks, lists, and working notes. `read_memory` and `edit_memory` read and update it.
 - Keeps the chat transcript token-efficient: internal `edit_memory` / `edit_persona` tool rounds are not persisted in `state.json` after the turn finishes, because the updated files are loaded fresh on the next turn.
-- Accepts a photo or file, saves it under `inbox/`, and can send text, images, and files back. A recent JPEG, PNG, or GIF is shown to the model; after a few more messages only the saved path remains.
+- Accepts a photo, a file, or a voice note. A voice note is transcribed with `openai/whisper-large-v3-turbo` and the words are sent to the chat model as `<voice>`. A photo or file is saved under `inbox/`. A recent JPEG, PNG, or GIF is shown to the model; after a few more messages only the saved path remains.
 - Answers only the user IDs in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.
 
 `/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation. `/heartbeat` runs a check-in now.

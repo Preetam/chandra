@@ -1110,6 +1110,79 @@ func TestInboundPhotoIsShownToTheModel(t *testing.T) {
 	require.Contains(t, string(raw), `"image_url"`)
 }
 
+type hearingLLM struct {
+	*mockLLM
+	transcript string
+	format     string
+	audio      []byte
+}
+
+func (h *hearingLLM) Transcribe(ctx context.Context, audio []byte, format string) (string, error) {
+	h.format = format
+	h.audio = append([]byte(nil), audio...)
+	if h.transcript == "" {
+		return "", fmt.Errorf("empty")
+	}
+	return h.transcript, nil
+}
+
+func TestVoiceNoteIsTranscribedIntoTheTurn(t *testing.T) {
+	layout := testLayout(t)
+	base := newMockLLM(t)
+	base.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("On it."), nil).Once()
+	hear := &hearingLLM{mockLLM: base, transcript: "order coffee beans"}
+	app, bot := newTestApp(t, layout, 7, nil, hear)
+	bot.payload = []byte("OggS-voice")
+	got := make(chan struct{})
+	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
+	bot.On("DownloadFile", mock.Anything, "v1", mock.Anything, mock.Anything).Return(nil).Once()
+	bot.On("SendReply", int64(7), "On it.", 1).Return(nil).Once().Run(func(mock.Arguments) { close(got) })
+
+	u := userUpdate(1, 7, "")
+	u.Message.Caption = "for Sam"
+	u.Message.Voice = &Voice{FileID: "v1", MimeType: "audio/ogg", FileSize: 12}
+	app.acceptUpdate(u)
+	waitForCall(t, got)
+
+	require.Equal(t, "ogg", hear.format)
+	require.Equal(t, "OggS-voice", string(hear.audio))
+	entries, err := os.ReadDir(layout.Inbox)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
+	req := base.request(0)
+	var user string
+	for _, m := range req.Messages {
+		if m.Role == "user" {
+			user = m.Content
+		}
+	}
+	require.Contains(t, user, "<voice>")
+	require.Contains(t, user, "for Sam\norder coffee beans")
+	require.Contains(t, user, "</voice>")
+
+	thread := app.state.Threads["7"]
+	require.NotEmpty(t, thread.Msgs)
+	require.True(t, thread.Msgs[0].Voice)
+	require.Equal(t, "for Sam\norder coffee beans", thread.Msgs[0].Content)
+	require.Empty(t, thread.Msgs[0].AttachRel)
+}
+
+func TestVoiceNoteWithoutTranscriberIsRefused(t *testing.T) {
+	layout := testLayout(t)
+	llm := newMockLLM(t)
+	app, bot := newTestApp(t, layout, 7, nil, llm)
+	refused := make(chan struct{})
+	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
+	bot.On("SendMessage", int64(7), "I couldn't hear that voice note.").Return(nil).Once().Run(func(mock.Arguments) { close(refused) })
+
+	u := userUpdate(1, 7, "")
+	u.Message.Voice = &Voice{FileID: "v1", FileSize: 12}
+	app.acceptUpdate(u)
+	waitForCall(t, refused)
+	llm.AssertNotCalled(t, "ChatCompletion", mock.Anything, mock.Anything)
+}
+
 func TestOversizedImageDocumentIsRefused(t *testing.T) {
 	layout := testLayout(t)
 	llm := newMockLLM(t)

@@ -404,6 +404,10 @@ func wrapUserMessage(m Msg, root string) string {
 		writeAttr(&b, "mime", mime)
 		writeAttr(&b, "size", size)
 		b.WriteString("/>")
+	} else if m.Voice {
+		b.WriteString("\n<voice>")
+		b.WriteString(xmlEscape(caption))
+		b.WriteString("</voice>")
 	} else if caption != "" {
 		b.WriteString("\n")
 		b.WriteString(xmlEscape(caption))
@@ -487,6 +491,7 @@ Each user message is wrapped in <message> with sender and sender_id. Use those t
 Never output <message>, <reply_to>, <attachment>, or <caption> tags yourself, and never simulate or predict future user messages. Only record facts in <memory> or <persona> that a user actually stated or a tool returned.
 A Telegram reply has a <reply_to message_id sender> element quoting the earlier message. Use it to see which line this one answers, including a reply to you. A message without it is not answering a specific line.
 A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> element. Its caption is in <caption>.
+A voice note is a <voice> element. The words inside it are what the person said. Treat them as the message.
 
 Standing persona (PERSONA.md) and working memory (MEMORY.md):
 - <persona> holds standing identity, tone, communication rules, and permanent people context. Change it with edit_persona only when the user explicitly sets or updates a standing rule or preference.

@@ -18,7 +18,7 @@ const (
 	shutdownWait     = 8 * time.Second
 )
 
-const helpText = `Send a message or a file. I can answer, use tools, and send files back.
+const helpText = `Send a message, a photo, or a voice note. I can answer, use tools, and send files back.
 
 /cancel stops the current task
 /reset clears this conversation
@@ -44,6 +44,7 @@ type app struct {
 	state         *State
 	root          context.Context
 	engine        *TurnEngine
+	speech        transcriber
 
 	runs   map[string]*chatRun
 	queues map[string][]Update
@@ -61,7 +62,7 @@ func newApp(bot messenger, llm completer, model string, layout DataLayout, reg *
 			primaryChat = id
 		}
 	}
-	return &app{
+	app := &app{
 		bot:           bot,
 		llm:           llm,
 		model:         model,
@@ -82,6 +83,10 @@ func newApp(bot messenger, llm completer, model string, layout DataLayout, reg *
 			ImageRoot: layout.Root,
 		},
 	}
+	if t, ok := llm.(transcriber); ok {
+		app.speech = t
+	}
+	return app
 }
 
 func (a *app) offset() int64 {
@@ -357,6 +362,8 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 			_ = a.bot.SendMessage(chatID, "That photo is too large for me to view.")
 		case err.Error() == "file is too large":
 			_ = a.bot.SendMessage(chatID, "That file is too large.")
+		case errors.Is(err, errUnheard):
+			_ = a.bot.SendMessage(chatID, "I couldn't hear that voice note.")
 		default:
 			slog.Error("save attachment", "err", err.Error())
 			_ = a.bot.SendMessage(chatID, "I couldn't save that file.")
@@ -374,7 +381,11 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	thread := a.state.getOrInitThread(chatKey)
 	thread.Pending = nil
-	thread.Msgs = append(thread.Msgs, userMessage(u.Message, text, saved))
+	spoken := userMessage(u.Message, text, saved)
+	if u.Message.Voice != nil {
+		spoken.Voice = true
+	}
+	thread.Msgs = append(thread.Msgs, spoken)
 	if len(thread.Msgs) > maxTranscriptMsgs {
 		thread.Msgs = thread.Msgs[len(thread.Msgs)-maxTranscriptMsgs:]
 	}
@@ -635,6 +646,9 @@ func attachmentOf(m *Message) (inboundFile, bool) {
 	if m == nil {
 		return inboundFile{}, false
 	}
+	if m.Voice != nil && m.Voice.FileID != "" {
+		return inboundFile{FileID: m.Voice.FileID, Name: "voice.ogg", Size: m.Voice.FileSize}, true
+	}
 	if m.Document != nil && m.Document.FileID != "" {
 		name := m.Document.FileName
 		if strings.TrimSpace(name) == "" {
@@ -659,11 +673,21 @@ func attachmentOf(m *Message) (inboundFile, bool) {
 var (
 	errImageTooLarge = errors.New("image is too large")
 	errPhotoTooLarge = errors.New("photo is too large")
+	errUnheard       = errors.New("voice note was not heard")
 )
 
-// userText saves an attachment under inbox/. The text is the caption only.
+// transcriber turns a voice note into text. Language is detected by the model.
+type transcriber interface {
+	Transcribe(ctx context.Context, audio []byte, format string) (string, error)
+}
+
+// userText saves an attachment under inbox/. The text is the caption only,
+// except a voice note, whose text is the transcript.
 func (a *app) userText(ctx context.Context, msg *Message) (text string, saved savedFile, err error) {
 	text = strings.TrimSpace(messageText(msg))
+	if msg != nil && msg.Voice != nil && msg.Voice.FileID != "" {
+		return a.voiceText(ctx, msg, text)
+	}
 	att, ok := attachmentOf(msg)
 	if !ok {
 		return text, savedFile{}, nil
@@ -707,6 +731,45 @@ func (a *app) userText(ctx context.Context, msg *Message) (text string, saved sa
 		saved.MIME = msg.Document.MimeType
 	}
 	return text, saved, nil
+}
+
+func (a *app) voiceText(ctx context.Context, msg *Message, caption string) (string, savedFile, error) {
+	if a.speech == nil {
+		return "", savedFile{}, errUnheard
+	}
+	att, ok := attachmentOf(msg)
+	if !ok {
+		return "", savedFile{}, errUnheard
+	}
+	if att.Size > maxOutboundBytes {
+		return "", savedFile{}, fmt.Errorf("file is too large")
+	}
+	if err := a.layout.EnsureDirs(); err != nil {
+		return "", savedFile{}, err
+	}
+	name := inboundName(msg.MessageID, att.Name)
+	dest := filepath.Join(a.layout.Inbox, name)
+	if err := a.bot.DownloadFile(ctx, att.FileID, dest, maxOutboundBytes); err != nil {
+		return "", savedFile{}, err
+	}
+	defer os.Remove(dest)
+	audio, err := os.ReadFile(dest)
+	if err != nil {
+		return "", savedFile{}, err
+	}
+	transcript, err := a.speech.Transcribe(ctx, audio, "ogg")
+	if err != nil {
+		slog.Error("transcribe voice", "err", err.Error())
+		return "", savedFile{}, errUnheard
+	}
+	transcript = strings.TrimSpace(transcript)
+	if transcript == "" {
+		return "", savedFile{}, errUnheard
+	}
+	if caption == "" {
+		return transcript, savedFile{}, nil
+	}
+	return caption + "\n" + transcript, savedFile{}, nil
 }
 
 func (a *app) stillCurrent(chatKey string, gen int) bool {

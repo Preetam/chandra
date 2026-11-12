@@ -3,6 +3,7 @@ package openrouter
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -135,6 +136,100 @@ func (c *Client) chatCompletionOnce(ctx context.Context, req *ChatCompletionRequ
 		return &out, false, fmt.Errorf("empty choices (body: %s)", truncateBody(raw))
 	}
 	return &out, false, nil
+}
+
+// WhisperTurbo is the speech-to-text model used for voice notes.
+const WhisperTurbo = "openai/whisper-large-v3-turbo"
+
+type transcriptionRequest struct {
+	Model      string       `json:"model"`
+	InputAudio inputAudioIn `json:"input_audio"`
+}
+
+type inputAudioIn struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
+}
+
+type transcriptionResponse struct {
+	Text  string    `json:"text"`
+	Error *APIError `json:"error,omitempty"`
+}
+
+// Transcribe sends audio to OpenRouter's speech-to-text endpoint.
+// format is a file type such as ogg. Language is left unset so the model can detect it.
+func (c *Client) Transcribe(ctx context.Context, audio []byte, format string) (string, error) {
+	if c.APIKey == "" {
+		return "", fmt.Errorf("openrouter: APIKey is required")
+	}
+	if len(audio) == 0 {
+		return "", fmt.Errorf("openrouter: audio is empty")
+	}
+	format = strings.TrimSpace(strings.ToLower(format))
+	if format == "" {
+		return "", fmt.Errorf("openrouter: audio format is required")
+	}
+
+	base := c.BaseURL
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	base = strings.TrimSuffix(base, "/")
+
+	body, err := json.Marshal(transcriptionRequest{
+		Model: WhisperTurbo,
+		InputAudio: inputAudioIn{
+			Data:   base64.StdEncoding.EncodeToString(audio),
+			Format: format,
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("openrouter: encode transcription: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/audio/transcriptions", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.AppReferer != "" {
+		httpReq.Header.Set("HTTP-Referer", c.AppReferer)
+	}
+	if c.AppTitle != "" {
+		httpReq.Header.Set("X-Title", c.AppTitle)
+		httpReq.Header.Set("X-OpenRouter-Title", c.AppTitle)
+	}
+
+	client := c.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	var out transcriptionResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", fmt.Errorf("openrouter: decode transcription: %w (body: %s)", err, truncateBody(raw))
+	}
+	if out.Error != nil {
+		return "", fmt.Errorf("%s", formatAPIError(out.Error))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateBody(raw))
+	}
+	text := strings.TrimSpace(out.Text)
+	if text == "" {
+		return "", fmt.Errorf("openrouter: empty transcription")
+	}
+	return text, nil
 }
 
 func isRateLimitHTTP(status int, apiErr *APIError) bool {

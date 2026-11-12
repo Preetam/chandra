@@ -48,6 +48,8 @@ type Msg struct {
 	ReplyToID     int    `json:"reply_to_id,omitempty"`
 	ReplyToSender string `json:"reply_to_sender,omitempty"`
 	ReplyToText   string `json:"reply_to_text,omitempty"`
+	// Voice is set when Content is the transcript of a Telegram voice note.
+	Voice bool `json:"voice,omitempty"`
 	// ImageRel is an inbox path for a JPEG, PNG, or GIF. Bytes are attached only while the message is recent.
 	ImageRel string `json:"image_rel,omitempty"`
 	// AttachRel is the inbox path of a file on this message.

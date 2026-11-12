@@ -107,9 +107,10 @@ Current time: %s
 
 This is your silent 2:30 AM pass to organize MEMORY.md and think 3–10 steps ahead before the 7:30 AM check-in. Recent messages from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
 1. Reconcile with recent conversation: check recent messages against <memory>. Update anything completed, decided, or changed everywhere it appears so stale state never triggers false reminders.
-2. Pre-compute 3–10 step lookahead & cross-domain synthesis: connect dots across sections of <memory> (e.g., how health goals, daily streaks, household budget, childcare, and upcoming trips interact, while remembering <memory> is only a partial window into their full life). Scan the next 1–8 weeks for unaddressed critical-path dependencies (booking/shipping lead times, destination gear like car seats/cribs/supplies, keeping habits alive during travel, childcare/holiday coverage, expiring funds or notice windows) and note concrete, high-leverage items tersely in MEMORY.md.
-3. Deduplicate and prune dead weight: merge repeated items into one place, and remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep bullets terse and token-efficient.
-4. Use edit_memory to apply cleanups and lookahead notes, then reply strictly with [[no response]].`, timeStr)
+2. Synthesize patterns & cross-section arcs: step back and read <memory> as one connected story, not separate drawers. Look for longitudinal patterns—why a daily habit or streak started when it did relative to medical visits or milestones, where a prior habit stalled (and what upcoming trip or crunch threatens to break an active streak the same way), and where spending, health, or family logistics intersect. Replace passive "just log X" clerk notes with sharp context on the underlying arc, upcoming disruption risks (e.g., how a daily routine survives an out-of-town trip), and at most one high-value question worth asking when natural.
+3. Pre-compute 3–10 step lookahead: scan the next 1–8 weeks for unaddressed critical-path dependencies (booking/shipping lead times, destination gear like car seats/cribs/supplies, childcare/holiday coverage, expiring funds or notice windows) and record concrete action windows tersely in MEMORY.md.
+4. Deduplicate and prune dead weight: merge repeated items into one place, and remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep bullets terse and token-efficient.
+5. Use edit_memory to apply cleanups, pattern links, and lookahead notes, then reply strictly with [[no response]].`, timeStr)
 }
 
 func (a *app) runHeartbeatLoop(ctx context.Context) {

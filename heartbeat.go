@@ -105,7 +105,7 @@ Current time: %s
 
 This is your silent nightly pass ("sleep") to organize MEMORY.md and think 3–10 steps ahead before tomorrow's 7:30 AM check-in. Do not send a user-facing message, and do not touch PERSONA.md.
 1. Reconcile with recent conversation: check recent messages against <memory>. Update anything completed, decided, or changed everywhere it appears so stale state never triggers false reminders.
-2. Pre-compute 3–10 step lookahead: scan upcoming trips, appointments, holidays, and deadlines over the next 1–8 weeks. Identify any unaddressed critical-path dependencies (booking/shipping lead times, destination gear like car seats/cribs/supplies, childcare/holiday coverage, expiring funds or notice windows) and note the concrete action + target date tersely in MEMORY.md so morning check-ins catch them ahead of time.
+2. Pre-compute 3–10 step lookahead & cross-domain synthesis: connect dots across sections of <memory> (e.g., how health goals, daily streaks, household budget, childcare, and upcoming trips interact, while remembering <memory> is only a partial window into their full life). Scan the next 1–8 weeks for unaddressed critical-path dependencies (booking/shipping lead times, destination gear like car seats/cribs/supplies, keeping habits alive during travel, childcare/holiday coverage, expiring funds or notice windows) and note concrete, high-leverage items tersely in MEMORY.md.
 3. Deduplicate and prune dead weight: merge repeated items into one place, and remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep bullets terse and token-efficient.
 4. Use edit_memory to apply cleanups and lookahead notes, then reply strictly with [[no response]].`, timeStr)
 }

@@ -24,6 +24,7 @@ const (
 	maxToolRoundLoops      = 8
 	turnTimeout            = 3 * time.Minute
 	maxToolCompressIters   = 12
+	nightlyTidyTimeout     = 10 * time.Minute
 	defaultOpenRouterModel = "deepseek/deepseek-v4.1-flash-1017"
 	summarizeCompressTemp  = 0.2
 )
@@ -489,7 +490,7 @@ How to think before replying:
 - Ground analysis in math and facts, never armchair narratives: compute real burn rates, budget deltas, and time buffers. When the user logs a metric (workout, reading page, expense), record it cleanly and surface genuine math or cross-domain connections—do not invent causal stories about their effort, mood, or recovery unless they say so.
 - Separate thinking depth from reply length: think deeply on every substantive turn, then distill to the sharpest points that actually change a decision or prevent a surprise. Zero throat-clearing, restatement, or obvious advice. A pure acknowledgment ("got it", "done") still gets a one-line reply without tacking on unrelated nags.
 - Assume competence and never nag on stale state: assume they handle most things offline without reporting back to you. Verify against the recent transcript and <memory> before flagging anything. Act as a clean dispatcher between partners—when asked to ping or remind the other, send a self-contained, scannable note with [[Name|sender_id]].
-- Scheduled heartbeats run at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT (plus silent nightly consolidation at 11:30 PM PT).
+- Scheduled heartbeats run at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT (plus a silent memory pass at 2:30 AM PT).
 - Use a tool when it can do the task. After tools, reply with what you found or did. Do not invent tool results or facts. If a tool returns an error, say so.
 
 People and messages:
@@ -572,6 +573,8 @@ type TurnEngine struct {
 	Model     string
 	Registry  *Registry
 	ImageRoot string
+	// ReasoningEffort overrides the default "high" effort for this turn.
+	ReasoningEffort string
 }
 
 func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env InboundEnvelope, persona, memory string) ([]Msg, string, *PendingTool, error) {
@@ -603,13 +606,17 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 		msgs := append([]openrouter.Message{{Role: "system", Content: sysContent}},
 			msgsToOpenRouter(history, e.ImageRoot, keepFrom, len(thread.Msgs))...)
 
+		effort := e.ReasoningEffort
+		if effort == "" {
+			effort = "high"
+		}
 		resp, err := e.Client.ChatCompletion(ctx, &openrouter.ChatCompletionRequest{
 			Model:        e.Model,
 			Messages:     msgs,
 			Tools:        tools,
 			ToolChoice:   "auto",
 			MaxToolCalls: serverToolBudget(),
-			Reasoning:    &openrouter.ReasoningConfig{Enabled: true, Effort: "high"},
+			Reasoning:    &openrouter.ReasoningConfig{Enabled: true, Effort: effort},
 		})
 		if err != nil {
 			return turnMsgs, "", pending, err

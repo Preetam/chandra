@@ -1566,7 +1566,9 @@ func TestHeartbeatHourSchedule(t *testing.T) {
 	require.True(t, isHeartbeatSlot(23, 29))
 	require.False(t, isHeartbeatSlot(23, 30))
 	require.False(t, isNightlyTidySlot(23, 0))
-	require.True(t, isNightlyTidySlot(23, 30))
+	require.False(t, isNightlyTidySlot(23, 30))
+	require.False(t, isNightlyTidySlot(2, 29))
+	require.True(t, isNightlyTidySlot(2, 30))
 }
 
 func TestHeartbeatSuppressesTelegramOnNoResponse(t *testing.T) {
@@ -1712,8 +1714,9 @@ func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {
 	expectToolThenText(llm, "c1", "edit_memory", `{"changes":[{"old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}]}`, "[[no response]]")
 
 	app, bot := newTestApp(t, layout, 12345, nil, llm)
+	app.state.Threads["99"] = ChatThread{Msgs: []Msg{{Role: "user", Content: "private mile time"}}}
 	loc := loadTimezone()
-	night := time.Date(2026, time.October, 15, 23, 30, 0, 0, loc)
+	night := time.Date(2026, time.October, 15, 2, 30, 0, 0, loc)
 
 	app.checkHeartbeatAt(context.Background(), night)
 	app.wg.Wait()
@@ -1722,6 +1725,10 @@ func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {
 	bot.AssertNotCalled(t, "SendReply", mock.Anything, mock.Anything, mock.Anything)
 	require.Equal(t, "Sent menu last week\n", loadMemory(layout.MemoryMD))
 	require.Empty(t, app.state.Threads["12345"].Msgs)
+	req := llm.request(0)
+	require.NotNil(t, req.Reasoning)
+	require.Equal(t, "max", req.Reasoning.Effort)
+	require.Contains(t, requestText(req), "private mile time")
 
 	// Pre-tidy backups exist with the original content.
 	memBak, err := os.ReadFile(filepath.Join(layout.MemoryBackups, "MEMORY-2026-10-15.md"))

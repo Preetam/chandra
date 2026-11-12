@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -58,7 +60,7 @@ func loadHeartbeat(path string) string {
 
 // isHeartbeatSlot returns true for the checkpoints in PT:
 // 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM.
-// 11:00 stays before 11:30 so it does not collide with the nightly tidy.
+// 11:00 is the last check-in. Memory consolidation runs at 2:30 AM, after the household is asleep.
 func isHeartbeatSlot(hour, min int) bool {
 	switch hour {
 	case 7, 19:
@@ -72,9 +74,9 @@ func isHeartbeatSlot(hour, min int) bool {
 	}
 }
 
-// isNightlyTidySlot returns true during the 11:30 PM PT window for silent memory consolidation.
+// isNightlyTidySlot returns true during the 2:30 AM PT window for silent memory consolidation.
 func isNightlyTidySlot(hour, min int) bool {
-	return hour == 23 && min >= 30
+	return hour == 2 && min >= 30
 }
 
 func buildHeartbeatPrompt(now time.Time, heartbeat string) string {
@@ -90,7 +92,7 @@ Review <persona>, <memory>, the recent conversation, and the heartbeat checklist
 1. Think 3–10 steps ahead across multiple horizons (today, next 7 days, 2–4 weeks, and 1–6 month deadlines): work backward from trips, appointments, expirations (FSA, leases, cancellations), and holidays to spot unstated prerequisites—gear at destination, shipping/booking lead times, childcare/payroll shifts, and schedule collisions—before they become last-minute scrambles.
 2. Only surface what adds real leverage right now—an unaddressed dependency whose lead-time window is opening/closing, a non-obvious collision, or a concrete run-of-show when the day warrants it. Do not state things they obviously know unless there is a timing trap or missing link attached.
 3. Check recent messages first: never repeat an item you already raised today, and if earlier heartbeats went unanswered, stay silent unless an imminent deadline is about to slip.
-4. Never use a heartbeat for small talk or standalone vocabulary words, and do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 11:30 PM nightly pass.
+4. Never use a heartbeat for small talk or standalone vocabulary words, and do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 2:30 AM memory pass.
 5. Silence is the strong default. If nothing genuinely high-leverage and timely needs attention right now, reply strictly with [[no response]].`, timeStr, heartbeat)
 }
 
@@ -103,7 +105,7 @@ func buildNightlyTidyPrompt(now time.Time) string {
 	return fmt.Sprintf(`[Nightly memory consolidation & lookahead]
 Current time: %s
 
-This is your silent nightly pass ("sleep") to organize MEMORY.md and think 3–10 steps ahead before tomorrow's 7:30 AM check-in. Do not send a user-facing message, and do not touch PERSONA.md.
+This is your silent 2:30 AM pass to organize MEMORY.md and think 3–10 steps ahead before the 7:30 AM check-in. Recent messages from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
 1. Reconcile with recent conversation: check recent messages against <memory>. Update anything completed, decided, or changed everywhere it appears so stale state never triggers false reminders.
 2. Pre-compute 3–10 step lookahead & cross-domain synthesis: connect dots across sections of <memory> (e.g., how health goals, daily streaks, household budget, childcare, and upcoming trips interact, while remembering <memory> is only a partial window into their full life). Scan the next 1–8 weeks for unaddressed critical-path dependencies (booking/shipping lead times, destination gear like car seats/cribs/supplies, keeping habits alive during travel, childcare/holiday coverage, expiring funds or notice windows) and note concrete, high-leverage items tersely in MEMORY.md.
 3. Deduplicate and prune dead weight: merge repeated items into one place, and remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep bullets terse and token-efficient.
@@ -177,7 +179,7 @@ func (a *app) checkNightlyTidyAt(ctx context.Context, now time.Time) {
 	a.mu.Lock()
 	primaryChat := a.primaryChatID
 	lastAt := a.state.LastTidyAt
-	if primaryChat == 0 {
+	if primaryChat == 0 || a.tidyRunning {
 		a.mu.Unlock()
 		return
 	}
@@ -188,82 +190,96 @@ func (a *app) checkNightlyTidyAt(ctx context.Context, now time.Time) {
 			return
 		}
 	}
-	chatKey := strconv.FormatInt(primaryChat, 10)
-	if _, busy := a.runs[chatKey]; busy {
-		a.mu.Unlock()
-		return
-	}
+	a.tidyRunning = true
 	a.state.LastTidyAt = now.Unix()
 	if err := a.layout.SaveState(a.state); err != nil {
 		slog.Error("save nightly tidy state", "err", err.Error())
 	}
-	a.launchNightlyTidyLocked(chatKey, primaryChat, now)
-	a.mu.Unlock()
-}
-
-func (a *app) launchNightlyTidyLocked(chatKey string, chatID int64, now time.Time) {
-	ctx, cancel := context.WithCancel(a.root)
-	gen := a.gen[chatKey]
-	a.runs[chatKey] = &chatRun{cancel: cancel, gen: gen}
+	digest := digestThreads(a.state.Threads)
 	a.wg.Add(1)
+	a.mu.Unlock()
+
 	go func() {
 		defer a.wg.Done()
-		defer cancel()
-		a.runNightlyTidyTurn(ctx, chatKey, chatID, gen, now)
-
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if cur, ok := a.runs[chatKey]; ok && cur.gen == gen {
-			delete(a.runs, chatKey)
-		}
-		if a.gen[chatKey] != gen {
-			return
-		}
-		q := a.queues[chatKey]
-		if len(q) == 0 {
-			delete(a.queues, chatKey)
-			return
-		}
-		next := q[0]
-		a.queues[chatKey] = q[1:]
-		a.launchLocked(chatKey, next)
+		defer func() {
+			a.mu.Lock()
+			a.tidyRunning = false
+			a.mu.Unlock()
+		}()
+		a.runNightlyTidyTurn(ctx, primaryChat, now, digest)
 	}()
 }
 
-func (a *app) runNightlyTidyTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
-	// Snapshot PERSONA.md and MEMORY.md before nightly consolidation edits memory.
+func digestThreads(threads map[string]ChatThread) string {
+	if len(threads) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(threads))
+	for key := range threads {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("\n\nRecent messages from every chat:")
+	for _, key := range keys {
+		var lines []string
+		for _, m := range threads[key].Msgs {
+			if m.Role != "user" && m.Role != "assistant" {
+				continue
+			}
+			if m.Role == "assistant" && len(m.ToolCalls) > 0 && strings.TrimSpace(m.Content) == "" {
+				continue
+			}
+			line := strings.TrimSpace(msgToTranscriptLine(m))
+			if line == "" {
+				continue
+			}
+			lines = append(lines, line)
+		}
+		if len(lines) > 20 {
+			lines = lines[len(lines)-20:]
+		}
+		if len(lines) == 0 {
+			continue
+		}
+		b.WriteString("\n\nChat ")
+		b.WriteString(key)
+		b.WriteByte('\n')
+		for _, line := range lines {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	const maxDigest = 12000
+	out := b.String()
+	if len(out) > maxDigest {
+		out = out[len(out)-maxDigest:]
+	}
+	return out
+}
+
+func (a *app) runNightlyTidyTurn(ctx context.Context, chatID int64, now time.Time, digest string) {
 	a.backupStandingAt(now)
 
-	a.mu.Lock()
-	if a.gen[chatKey] != gen {
-		a.mu.Unlock()
-		return
-	}
-	thread := a.state.getOrInitThread(chatKey)
-	snapshot := thread
-	a.mu.Unlock()
-
-	turnCtx, turnCancel := context.WithTimeout(ctx, turnTimeout)
+	turnCtx, turnCancel := context.WithTimeout(ctx, nightlyTidyTimeout)
 	defer turnCancel()
 
-	tidyMsg := Msg{
+	snapshot := ChatThread{Msgs: []Msg{{
 		Role:    "user",
-		Content: buildNightlyTidyPrompt(now),
+		Content: buildNightlyTidyPrompt(now) + digest,
 		Sender:  "system",
 		ChatID:  chatID,
 		Time:    now.In(loadTimezone()).Format(time.RFC3339),
-	}
-	snapshot.Msgs = append(snapshot.Msgs, tidyMsg)
-
+	}}}
 	env := InboundEnvelope{
 		Timestamp: now,
 		ChatID:    chatID,
 		Sender:    "system",
 		Channel:   "nightly_tidy",
 	}
-	sink := &FileSink{}
-	turnCtx = WithFileSink(turnCtx, sink)
-	_, _, _, err := a.engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
+	engine := *a.engine
+	engine.ReasoningEffort = "max"
+	_, _, _, err := engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			logModelErr(err)

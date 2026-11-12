@@ -45,6 +45,7 @@ type app struct {
 	root          context.Context
 	engine        *TurnEngine
 	speech        transcriber
+	tidyRunning   bool
 
 	runs   map[string]*chatRun
 	queues map[string][]Update

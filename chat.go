@@ -518,7 +518,7 @@ Web:
 You can search the web and open a page. Use that for current facts such as hours, prices, news, and whether something is open. Name the page you used. Do not invent current facts.
 
 If a tool result says confirmation is required, ask the user to reply /confirm. Do not claim the action already happened.
-The user can send /cancel to stop the current task and /reset to clear this chat.`,
+The user can send /cancel to stop the current task, /reset to clear this chat, and /memory to run a deep memory update now.`,
 		timezone)
 
 	sys += "\n\n<persona>\n" + xmlEscape(persona) + "\n</persona>"

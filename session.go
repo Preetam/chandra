@@ -23,7 +23,8 @@ const helpText = `Send a message, a photo, or a voice note. I can answer, use to
 /cancel stops the current task
 /reset clears this conversation
 /confirm runs an action that asked for confirmation
-/heartbeat runs a heartbeat check on demand`
+/heartbeat runs a heartbeat check on demand
+/memory runs a deep memory update now`
 
 type chatRun struct {
 	cancel context.CancelFunc
@@ -236,6 +237,15 @@ func (a *app) acceptUpdate(u Update) {
 		a.resetChatLocked(chatKey)
 		a.mu.Unlock()
 		_ = a.bot.SendMessage(msg.Chat.ID, "Conversation cleared.")
+		return
+	case "memory":
+		started := a.startMemoryPassLocked(msg.Chat.ID, time.Now())
+		a.mu.Unlock()
+		if started {
+			_ = a.bot.SendMessage(msg.Chat.ID, "Updating memory.")
+		} else {
+			_ = a.bot.SendMessage(msg.Chat.ID, "Memory update is already running.")
+		}
 		return
 	}
 

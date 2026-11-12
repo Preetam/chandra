@@ -12,7 +12,7 @@ Personal Telegram assistant in a single Go binary. It keeps a conversation per c
 - Accepts a photo, a file, or a voice note. A voice note is transcribed with `openai/whisper-large-v3-turbo` and the words are sent to the chat model as `<voice>`. A photo or file is saved under `inbox/`. A recent JPEG, PNG, or GIF is shown to the model; after a few more messages only the saved path remains.
 - Answers only the user IDs in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.
 
-`/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation. `/heartbeat` runs a check-in now.
+`/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation. `/heartbeat` runs a check-in now. `/memory` runs the deep memory update now.
 
 At 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `PERSONA.md`, `MEMORY.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first ID in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat. At 2:30 AM PT it runs a silent consolidation pass over every chat to reconcile `MEMORY.md` with the day and prune stale items. A message sent during that pass is answered immediately.
 

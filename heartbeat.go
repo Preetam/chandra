@@ -135,7 +135,7 @@ func (a *app) checkHeartbeat(ctx context.Context) {
 
 func (a *app) checkHeartbeatAt(ctx context.Context, now time.Time) {
 	if isNightlyTidySlot(now.Hour(), now.Minute()) {
-		a.checkNightlyTidyAt(ctx, now)
+		a.checkNightlyTidyAt(now)
 		return
 	}
 	if !isHeartbeatSlot(now.Hour(), now.Minute()) {
@@ -174,7 +174,7 @@ func (a *app) checkHeartbeatAt(ctx context.Context, now time.Time) {
 	a.mu.Unlock()
 }
 
-func (a *app) checkNightlyTidyAt(ctx context.Context, now time.Time) {
+func (a *app) checkNightlyTidyAt(now time.Time) {
 	loc := now.Location()
 	a.mu.Lock()
 	primaryChat := a.primaryChatID
@@ -190,6 +190,16 @@ func (a *app) checkNightlyTidyAt(ctx context.Context, now time.Time) {
 			return
 		}
 	}
+	a.startMemoryPassLocked(primaryChat, now)
+	a.mu.Unlock()
+}
+
+// startMemoryPassLocked begins the deep memory pass. The caller holds a.mu.
+// It does not take the chat run lock, so a live message is still answered.
+func (a *app) startMemoryPassLocked(chatID int64, now time.Time) bool {
+	if a.tidyRunning {
+		return false
+	}
 	a.tidyRunning = true
 	a.state.LastTidyAt = now.Unix()
 	if err := a.layout.SaveState(a.state); err != nil {
@@ -197,8 +207,6 @@ func (a *app) checkNightlyTidyAt(ctx context.Context, now time.Time) {
 	}
 	digest := digestThreads(a.state.Threads)
 	a.wg.Add(1)
-	a.mu.Unlock()
-
 	go func() {
 		defer a.wg.Done()
 		defer func() {
@@ -206,8 +214,9 @@ func (a *app) checkNightlyTidyAt(ctx context.Context, now time.Time) {
 			a.tidyRunning = false
 			a.mu.Unlock()
 		}()
-		a.runNightlyTidyTurn(ctx, primaryChat, now, digest)
+		a.runNightlyTidyTurn(a.root, chatID, now, digest)
 	}()
+	return true
 }
 
 func digestThreads(threads map[string]ChatThread) string {

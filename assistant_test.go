@@ -1744,6 +1744,31 @@ func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
 }
 
+func TestMemoryCommandRunsDeepPassWithoutBlockingChat(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: send menu\n"), 0o600))
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "c1", "edit_memory", `{"changes":[{"old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}]}`, "[[no response]]")
+	expectText(llm, "Noted.")
+
+	app, bot := newTestApp(t, layout, 7, nil, llm)
+	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
+	started := make(chan struct{})
+	bot.On("SendMessage", int64(7), "Updating memory.").Return(nil).Once().Run(func(mock.Arguments) { close(started) })
+	bot.On("SendReply", int64(7), "Noted.", 2).Return(nil).Once()
+
+	app.acceptUpdate(userUpdate(1, 7, "/memory"))
+	waitForCall(t, started)
+	app.wg.Wait()
+	require.Equal(t, "max", llm.request(0).Reasoning.Effort)
+	require.Equal(t, "Sent menu last week\n", loadMemory(layout.MemoryMD))
+	require.Empty(t, app.state.Threads["7"].Msgs)
+
+	app.acceptUpdate(userUpdate(2, 7, "still here"))
+	app.wg.Wait()
+	require.Len(t, app.state.Threads["7"].Msgs, 2)
+}
+
 func TestManualHeartbeatSilent(t *testing.T) {
 	layout := testLayout(t)
 	require.NoError(t, ensureHeartbeatMarkdown(layout.HeartbeatMD))

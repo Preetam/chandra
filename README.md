@@ -14,7 +14,7 @@ Personal Telegram assistant in a single Go binary. It keeps a conversation per c
 
 `/cancel` stops the current task. `/reset` clears the conversation. `/confirm` runs a tool that asked for confirmation. `/heartbeat` runs a check-in now. `/memory` runs the deep memory update now.
 
-At 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT Chandra gets a check-in turn with `HEARTBEAT.md`, `PERSONA.md`, `MEMORY.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first ID in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat. At 2:30 AM PT it runs a silent consolidation pass over every chat to reconcile `MEMORY.md` with the day and prune stale items. A message sent during that pass is answered immediately.
+At 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT Chandra gets a max-reasoning check-in turn with `HEARTBEAT.md`, `PERSONA.md`, `MEMORY.md`, and the time. It can message the primary chat (the group if `TELEGRAM_GROUP_ID` is set, otherwise the first ID in `TELEGRAM_USER_ID`). If it replies `[[no response]]`, nothing is sent and the turn is not saved to the chat; a live message arriving during a scheduled check-in cancels it so interactive replies are never delayed. At 2:30 AM PT it runs a silent max-reasoning consolidation pass over recent human conversations to keep `MEMORY.md` accurate and prune passed dates. A message sent during that pass is answered immediately.
 
 The system prompt has no clock. Static instructions and `<persona>` are the cached prefix. `<memory>` is inserted after the prior transcript, immediately before the message being answered, so editing it does not bust that prefix.
 

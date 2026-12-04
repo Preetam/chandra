@@ -89,11 +89,11 @@ Current time: %s
 </heartbeat>
 
 Review <persona>, <memory>, the recent conversation, and the heartbeat checklist above as Chief of Staff:
-1. Think 3–10 steps ahead across multiple horizons (today, next 7 days, 2–4 weeks, and 1–6 month deadlines): work backward from trips, appointments, expirations (FSA, leases, cancellations), and holidays to spot unstated prerequisites—gear at destination, shipping/booking lead times, childcare/payroll shifts, and schedule collisions—before they become last-minute scrambles.
-2. Only surface what adds real leverage right now—an unaddressed dependency whose lead-time window is opening/closing, a non-obvious collision, or a concrete run-of-show when the day warrants it. Do not state things they obviously know unless there is a timing trap or missing link attached.
-3. Check recent messages first: never repeat an item you already raised today, and if earlier heartbeats went unanswered, stay silent unless an imminent deadline is about to slip.
-4. Never use a heartbeat for small talk or standalone vocabulary words, and do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 2:30 AM memory pass.
-5. Silence is the strong default. If nothing genuinely high-leverage and timely needs attention right now, reply strictly with [[no response]].`, timeStr, heartbeat)
+1. Think deeply (3–10 steps ahead) across today, the next 7 days, and upcoming 2–8 week deadlines to check whether a real dependency, collision, or booking/shipping lead-time window actually requires attention right now.
+2. One well-timed heads-up per topic: check recent messages first. If you already surfaced an item and nobody replied, ownership is with them—do not repeat, reframe, or re-escalate it in a later heartbeat unless genuinely new facts changed the situation.
+3. Respect the open world: assume unconfirmed past items were handled offline unless the user says otherwise. Never ping just to ask for a status update on something they didn't report back on, and never use a heartbeat for small talk or standalone vocabulary words.
+4. Do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 2:30 AM memory pass.
+5. Silence is the default. Earn attention by speaking only when a message genuinely prevents a surprise or unlocks a real decision; otherwise reply strictly with [[no response]].`, timeStr, heartbeat)
 }
 
 func buildHeartbeatTranscriptMarker(now time.Time) string {
@@ -105,12 +105,43 @@ func buildNightlyTidyPrompt(now time.Time) string {
 	return fmt.Sprintf(`[Nightly memory consolidation & lookahead]
 Current time: %s
 
-This is your silent 2:30 AM pass to organize MEMORY.md and think 3–10 steps ahead before the 7:30 AM check-in. Recent messages from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
-1. Reconcile with recent conversation: check recent messages against <memory>. Update anything completed, decided, or changed everywhere it appears so stale state never triggers false reminders.
-2. Synthesize patterns & cross-section arcs: step back and read <memory> as one connected story, not separate drawers. Look for longitudinal patterns—why a daily habit or streak started when it did relative to medical visits or milestones, where a prior habit stalled (and what upcoming trip or crunch threatens to break an active streak the same way), and where spending, health, or family logistics intersect. Replace passive "just log X" clerk notes with sharp context on the underlying arc, upcoming disruption risks (e.g., how a daily routine survives an out-of-town trip), and at most one high-value question worth asking when natural.
-3. Pre-compute 3–10 step lookahead: scan the next 1–8 weeks for unaddressed critical-path dependencies (booking/shipping lead times, destination gear like car seats/cribs/supplies, childcare/holiday coverage, expiring funds or notice windows) and record concrete action windows tersely in MEMORY.md.
-4. Deduplicate and prune dead weight: merge repeated items into one place, and remove past calendar entries, finished one-off errands, and old research that no longer affects future decisions. Keep bullets terse and token-efficient.
-5. Use edit_memory to apply cleanups, pattern links, and lookahead notes, then reply strictly with [[no response]].`, timeStr)
+This is your silent 2:30 AM pass to keep MEMORY.md clean, accurate, and useful. Recent human conversations from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
+1. Reconcile ground truth: check recent human messages against <memory> and update anything completed, decided, or changed everywhere it appears.
+2. Prune passed dates and dead weight: drop past calendar entries, finished errands, and old research. If a past date or to-do went unreported, assume it was handled offline and drop it instead of tracking an "unreported" post-mortem.
+3. Keep only grounded forward context: where upcoming confirmed milestones (trips, appointments, expirations, closures) have real unaddressed prerequisites or cross-domain connections grounded in what the users said, record concise factual bullets and action windows.
+4. Keep MEMORY.md strictly a state board—never a scratchpad or behavioral audit. Never write heartbeat scripts (e.g. "Ask order for 7:30"), response-rate analyses, missed-day counts, or theories about why the users were quiet.
+5. Use edit_memory only if MEMORY.md actually needs updates, then reply strictly with [[no response]].`, timeStr)
+}
+
+func isHeartbeatMarker(m Msg) bool {
+	return m.Role == "user" && m.Sender == "system" && strings.HasPrefix(m.Content, "[Heartbeat check-in]")
+}
+
+func isHumanMessage(m Msg) bool {
+	return m.Role == "user" && m.Sender != "system"
+}
+
+// filterUnansweredHeartbeats drops heartbeat check-in turns that received no
+// human reply after them, so the nightly memory pass does not feed its own
+// unanswered monologues back into MEMORY.md.
+func filterUnansweredHeartbeats(msgs []Msg) []Msg {
+	out := make([]Msg, 0, len(msgs))
+	for i := 0; i < len(msgs); {
+		if !isHeartbeatMarker(msgs[i]) {
+			out = append(out, msgs[i])
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(msgs) && msgs[end].Role != "user" {
+			end++
+		}
+		if end < len(msgs) && isHumanMessage(msgs[end]) {
+			out = append(out, msgs[i:end]...)
+		}
+		i = end
+	}
+	return out
 }
 
 func (a *app) runHeartbeatLoop(ctx context.Context) {
@@ -230,10 +261,10 @@ func digestThreads(threads map[string]ChatThread) string {
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	b.WriteString("\n\nRecent messages from every chat:")
+	wroteChat := false
 	for _, key := range keys {
 		var lines []string
-		for _, m := range threads[key].Msgs {
+		for _, m := range filterUnansweredHeartbeats(threads[key].Msgs) {
 			if m.Role != "user" && m.Role != "assistant" {
 				continue
 			}
@@ -252,6 +283,10 @@ func digestThreads(threads map[string]ChatThread) string {
 		if len(lines) == 0 {
 			continue
 		}
+		if !wroteChat {
+			b.WriteString("\n\nRecent messages from every chat:")
+			wroteChat = true
+		}
 		b.WriteString("\n\nChat ")
 		b.WriteString(key)
 		b.WriteByte('\n')
@@ -259,6 +294,9 @@ func digestThreads(threads map[string]ChatThread) string {
 			b.WriteString(line)
 			b.WriteByte('\n')
 		}
+	}
+	if !wroteChat {
+		return ""
 	}
 	const maxDigest = 12000
 	out := b.String()
@@ -302,7 +340,7 @@ func (a *app) runNightlyTidyTurn(ctx context.Context, chatID int64, now time.Tim
 func (a *app) launchHeartbeatLocked(chatKey string, chatID int64, now time.Time) {
 	ctx, cancel := context.WithCancel(a.root)
 	gen := a.gen[chatKey]
-	a.runs[chatKey] = &chatRun{cancel: cancel, gen: gen}
+	a.runs[chatKey] = &chatRun{cancel: cancel, gen: gen, heartbeat: true}
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -351,7 +389,7 @@ func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64
 	snapshot := thread
 	a.mu.Unlock()
 
-	turnCtx, turnCancel := context.WithTimeout(ctx, turnTimeout)
+	turnCtx, turnCancel := context.WithTimeout(ctx, heartbeatTimeout)
 	defer turnCancel()
 
 	if estimateTokens(snapshot) > toolCompressThreshold {
@@ -383,7 +421,9 @@ func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64
 	}
 	sink := &FileSink{}
 	turnCtx = WithFileSink(turnCtx, sink)
-	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
+	engine := *a.engine
+	engine.ReasoningEffort = "max"
+	turnMsgs, reply, pending, err := engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
 	if err != nil || ctx.Err() != nil {
 		pending = nil
 	}

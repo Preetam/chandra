@@ -1750,6 +1750,82 @@ func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
 }
 
+func TestHeartbeatUsesMaxReasoningAndYieldsToLiveMessage(t *testing.T) {
+	layout := testLayout(t)
+	require.NoError(t, ensureHeartbeatMarkdown(layout.HeartbeatMD))
+
+	started := make(chan struct{})
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, requestContaining("[Heartbeat check-in]")).
+		Run(func(args mock.Arguments) {
+			close(started)
+			<-args.Get(0).(context.Context).Done()
+		}).
+		Return(nil, context.Canceled).Once()
+	llm.On("ChatCompletion", mock.Anything, requestContaining("live message")).
+		Return(textResp("Live reply."), nil).Once()
+
+	app, bot := newTestApp(t, layout, 12345, nil, llm)
+	bot.On("SendChatAction", int64(12345), "typing").Return(nil).Maybe()
+	bot.On("SendReply", int64(12345), "Live reply.", 1).Return(nil).Once()
+
+	loc := loadTimezone()
+	morning := time.Date(2026, time.December, 4, 7, 30, 0, 0, loc)
+	app.checkHeartbeatAt(context.Background(), morning)
+	waitForCall(t, started)
+
+	// A live user message cancels the in-flight scheduled heartbeat and runs immediately.
+	app.acceptUpdate(userUpdate(1, 12345, "live message"))
+	app.wg.Wait()
+
+	bot.AssertExpectations(t)
+	require.Equal(t, 2, llm.calls())
+	require.Equal(t, "max", llm.request(0).Reasoning.Effort)
+	require.Equal(t, "high", llm.request(1).Reasoning.Effort)
+
+	thread := app.state.Threads["12345"]
+	require.Len(t, thread.Msgs, 2)
+	require.Equal(t, "live message", thread.Msgs[0].Content)
+	require.Equal(t, "Live reply.", thread.Msgs[1].Content)
+}
+
+func TestDigestThreadsExcludesUnansweredHeartbeats(t *testing.T) {
+	loc := loadTimezone()
+	hb1 := buildHeartbeatTranscriptMarker(time.Date(2026, time.December, 1, 7, 30, 0, 0, loc))
+	hb2 := buildHeartbeatTranscriptMarker(time.Date(2026, time.December, 3, 7, 30, 0, 0, loc))
+	hb3 := buildHeartbeatTranscriptMarker(time.Date(2026, time.December, 4, 7, 30, 0, 0, loc))
+
+	threads := map[string]ChatThread{
+		"-100": {Msgs: []Msg{
+			{Role: "user", Sender: "system", Content: hb1},
+			{Role: "assistant", Content: "Call Omni before noon"},
+			{Role: "user", Sender: "Preetam", SenderID: 1, Content: "skipped it"},
+			{Role: "assistant", Content: "Noted."},
+			{Role: "user", Sender: "system", Content: hb2},
+			{Role: "assistant", Content: "Ped line closes at 5"},
+			{Role: "user", Sender: "system", Content: hb3},
+			{Role: "assistant", Content: "Kindercare closures"},
+		}},
+		"-200": {Msgs: []Msg{
+			{Role: "user", Sender: "system", Content: hb3},
+			{Role: "assistant", Content: "Unanswered monologue"},
+		}},
+		"869": {Msgs: []Msg{
+			{Role: "user", Sender: "Preetam", SenderID: 1, Content: "ran 1 mile"},
+			{Role: "assistant", Content: "Logged."},
+		}},
+	}
+
+	got := digestThreads(threads)
+	require.Contains(t, got, "Call Omni before noon")
+	require.Contains(t, got, "skipped it")
+	require.Contains(t, got, "ran 1 mile")
+	require.NotContains(t, got, "Ped line closes at 5")
+	require.NotContains(t, got, "Kindercare closures")
+	require.NotContains(t, got, "Unanswered monologue")
+	require.NotContains(t, got, "Chat -200")
+}
+
 func TestMemoryCommandRunsDeepPassWithoutBlockingChat(t *testing.T) {
 	layout := testLayout(t)
 	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: send menu\n"), 0o600))

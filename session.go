@@ -27,8 +27,9 @@ const helpText = `Send a message, a photo, or a voice note. I can answer, use to
 /memory runs a deep memory update now`
 
 type chatRun struct {
-	cancel context.CancelFunc
-	gen    int
+	cancel    context.CancelFunc
+	gen       int
+	heartbeat bool
 }
 
 // app is one process: Telegram updates in, one active turn per chat, state on disk.
@@ -249,7 +250,12 @@ func (a *app) acceptUpdate(u Update) {
 		return
 	}
 
-	if _, busy := a.runs[chatKey]; busy {
+	if run, busy := a.runs[chatKey]; busy {
+		// A live message always preempts a background scheduled heartbeat so
+		// max-reasoning check-ins never delay an interactive reply.
+		if run.heartbeat {
+			run.cancel()
+		}
 		q := a.queues[chatKey]
 		if len(q) >= maxQueuedPerChat {
 			a.mu.Unlock()

@@ -129,7 +129,7 @@ func (r *Registry) Call(ctx context.Context, name, rawArgs string) (string, erro
 
 // registerBuiltinTools adds the tools that ship with the bot.
 func registerBuiltinTools(r *Registry, layout DataLayout) error {
-	if err := registerMemoryTools(r, layout.PersonaMD, layout.MemoryMD); err != nil {
+	if err := registerWorkspaceTools(r, layout.Root); err != nil {
 		return err
 	}
 	if err := registerReadFile(r, layout.Root); err != nil {

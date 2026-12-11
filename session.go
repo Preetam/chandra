@@ -34,20 +34,21 @@ type chatRun struct {
 
 // app is one process: Telegram updates in, one active turn per chat, state on disk.
 type app struct {
-	mu            sync.Mutex
-	bot           messenger
-	llm           completer
-	model         string
-	layout        DataLayout
-	registry      *Registry
-	allowed       map[int64]struct{}
-	groupID       int64
-	primaryChatID int64
-	state         *State
-	root          context.Context
-	engine        *TurnEngine
-	speech        transcriber
-	tidyRunning   bool
+	mu             sync.Mutex
+	bot            messenger
+	llm            completer
+	model          string
+	layout         DataLayout
+	registry       *Registry
+	allowed        map[int64]struct{}
+	groupID        int64
+	primaryChatID  int64
+	state          *State
+	root           context.Context
+	engine         *TurnEngine
+	speech         transcriber
+	tidyRunning    bool
+	lastReminderAt time.Time
 
 	runs   map[string]*chatRun
 	queues map[string][]Update

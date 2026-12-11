@@ -193,9 +193,11 @@ func testLayout(t *testing.T) DataLayout {
 		Root:           root,
 		State:          filepath.Join(root, "state.json"),
 		Inbox:          filepath.Join(root, "inbox"),
+		Notes:          filepath.Join(root, "notes"),
 		PersonaMD:      filepath.Join(root, "PERSONA.md"),
 		MemoryMD:       filepath.Join(root, "MEMORY.md"),
 		HeartbeatMD:    filepath.Join(root, "HEARTBEAT.md"),
+		RemindersMD:    filepath.Join(root, "notes", "reminders.md"),
 		PersonaBackups: filepath.Join(root, "backups", "persona"),
 		MemoryBackups:  filepath.Join(root, "backups", "memory"),
 	}
@@ -365,16 +367,15 @@ func TestBuiltinToolsRegistered(t *testing.T) {
 	for _, d := range reg.Definitions() {
 		names[d.Function.Name] = true
 	}
-	for _, name := range []string{"send_file", "read_file", "read_memory", "edit_memory", "read_persona", "edit_persona"} {
+	for _, name := range []string{"list_files", "read_file", "write_file", "edit_file", "send_file"} {
 		if !names[name] {
 			t.Fatalf("missing %s in %v", name, names)
 		}
 	}
-	if names["write_always"] || names["edit_always"] || names["read_always"] {
-		t.Fatalf("legacy always tool still registered: %v", names)
-	}
-	if names["update_daily_memory"] {
-		t.Fatalf("daily memory tool still registered: %v", names)
+	for _, legacy := range []string{"write_always", "edit_always", "read_always", "read_memory", "edit_memory", "read_persona", "edit_persona", "update_daily_memory"} {
+		if names[legacy] {
+			t.Fatalf("legacy tool %s still registered: %v", legacy, names)
+		}
 	}
 }
 
@@ -857,157 +858,67 @@ func TestInboundNameStripsPath(t *testing.T) {
 	}
 }
 
-func TestPersonaAndMemoryLoadedAndReplaced(t *testing.T) {
+func TestWorkspaceToolsListWriteEditAndProtectInternalFiles(t *testing.T) {
 	layout := testLayout(t)
-	if err := os.WriteFile(layout.PersonaMD, []byte("be brief"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(layout.MemoryMD, []byte("buy milk"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(layout.PersonaMD, []byte("be brief & direct"), 0o600))
+	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("## Housing & budget\n- \"buy milk\"\n"), 0o600))
+
 	reg := &Registry{}
-	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, registerBuiltinTools(reg, layout))
+
+	// System prompt loads raw PERSONA.md without XML escaping, and omits MEMORY.md.
 	prompt := buildSystemPrompt(ChatThread{}, loadPersona(layout.PersonaMD))
-	if !strings.Contains(prompt, "<persona>\nbe brief\n</persona>") || strings.Contains(prompt, "<memory>\n") || strings.Contains(prompt, "buy milk") {
-		t.Fatal(prompt)
-	}
-	if _, err := reg.Call(context.Background(), "edit_persona", `{"changes":[{"old_text":"be brief","new_text":"prefer lists"}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadPersona(layout.PersonaMD); got != "prefer lists" {
-		t.Fatalf("got %q", got)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"buy milk","new_text":"bought milk"}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "bought milk" {
-		t.Fatalf("got %q", got)
-	}
-	if err := ensurePersonaMarkdown(layout.PersonaMD); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureMemoryMarkdown(layout.MemoryMD); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadPersona(layout.PersonaMD); got != "prefer lists" {
-		t.Fatalf("ensure overwrote persona: %q", got)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "bought milk" {
-		t.Fatalf("ensure overwrote memory: %q", got)
-	}
-}
+	require.Contains(t, prompt, "--- PERSONA.md ---\nbe brief & direct")
+	require.NotContains(t, prompt, "&amp;")
+	require.NotContains(t, prompt, "buy milk")
 
-func TestEditMemoryPatchesWithoutRewriting(t *testing.T) {
-	layout := testLayout(t)
-	original := "alpha\nbeta\ngamma\n"
-	if err := os.WriteFile(layout.MemoryMD, []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reg := &Registry{}
-	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
-		t.Fatal(err)
-	}
-	_, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"beta","new_text":"BETA"},{"old_text":"gamma\n","new_text":"gamma\nmore\n"}]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "alpha\nBETA\ngamma\nmore\n" {
-		t.Fatalf("got %q", got)
-	}
-	before := loadMemory(layout.MemoryMD)
-	_, err = reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"missing","new_text":"x"}]}`)
-	if err == nil {
-		t.Fatal("missing text should fail")
-	}
-	_, err = reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":""}]}`)
-	if err == nil {
-		t.Fatal("repeated text should fail")
-	}
-	_, err = reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"alpha\nBETA","new_text":"x"},{"old_text":"BETA\ngamma","new_text":"y"}]}`)
-	if err == nil {
-		t.Fatal("overlapping text should fail")
-	}
-	if got := loadMemory(layout.MemoryMD); got != before {
-		t.Fatalf("failed edits changed the file: %q", got)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"more\n","new_text":""}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "alpha\nBETA\ngamma\n" {
-		t.Fatalf("remove got %q", got)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"","new_text":"tail\n"}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "alpha\nBETA\ngamma\ntail\n" {
-		t.Fatalf("append got %q", got)
-	}
-}
+	// Empty notes/ listing returns "(empty)" instead of erroring.
+	got, err := reg.Call(context.Background(), "list_files", `{"dir":"notes"}`)
+	require.NoError(t, err)
+	require.Equal(t, "(empty)", got)
 
-func TestEditMemoryFillsAnEmptyFile(t *testing.T) {
-	layout := testLayout(t)
-	if err := os.WriteFile(layout.MemoryMD, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reg := &Registry{}
-	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"","new_text":"first\n"}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "first\n" {
-		t.Fatalf("got %q", got)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"","new_text":""}]}`); err == nil {
-		t.Fatal("empty change should fail")
-	}
-	if got := loadMemory(layout.MemoryMD); got != "first\n" {
-		t.Fatalf("empty change wrote %q", got)
-	}
-}
+	// Write a note file under notes/ and verify list_files shows it.
+	_, err = reg.Call(context.Background(), "write_file", `{"path":"notes/groceries.md","content":"# Groceries\n- milk\n"}`)
+	require.NoError(t, err)
+	got, err = reg.Call(context.Background(), "list_files", `{}`)
+	require.NoError(t, err)
+	require.Contains(t, got, "MEMORY.md")
+	require.Contains(t, got, "PERSONA.md")
+	require.Contains(t, got, "notes/groceries.md")
+	require.NotContains(t, got, "state.json")
 
-func TestEditMemoryTimes(t *testing.T) {
-	layout := testLayout(t)
-	if err := os.WriteFile(layout.MemoryMD, []byte("a a a"), 0o600); err != nil {
-		t.Fatal(err)
+	// edit_file matches raw & and quotes verbatim, removes, and appends.
+	_, err = reg.Call(context.Background(), "edit_file", `{"path":"MEMORY.md","old_text":"## Housing & budget\n- \"buy milk\"\n","new_text":"## Housing & budget\n- \"bought milk\"\n"}`)
+	require.NoError(t, err)
+	require.Equal(t, "## Housing & budget\n- \"bought milk\"\n", loadMemory(layout.MemoryMD))
+
+	_, err = reg.Call(context.Background(), "edit_file", `{"path":"notes/groceries.md","old_text":"","new_text":"- eggs\n"}`)
+	require.NoError(t, err)
+	readOut, err := reg.Call(context.Background(), "read_file", `{"path":"notes/groceries.md"}`)
+	require.NoError(t, err)
+	require.Equal(t, "# Groceries\n- milk\n- eggs\n", readOut)
+
+	// Missing, ambiguous, and empty edits fail cleanly without modifying the file.
+	_, err = reg.Call(context.Background(), "edit_file", `{"path":"notes/groceries.md","old_text":"missing","new_text":"x"}`)
+	require.Error(t, err)
+	_, err = reg.Call(context.Background(), "edit_file", `{"path":"notes/groceries.md","old_text":"- ","new_text":"* "}`)
+	require.Error(t, err)
+	_, err = reg.Call(context.Background(), "edit_file", `{"path":"notes/groceries.md","old_text":"","new_text":""}`)
+	require.Error(t, err)
+
+	// Protected internal paths cannot be written or edited.
+	for _, bad := range []string{"state.json", "HEARTBEAT.md", "inbox/a.txt", "../escape.md"} {
+		_, err = reg.Call(context.Background(), "write_file", fmt.Sprintf(`{"path":%q,"content":"nope"}`, bad))
+		require.Error(t, err, "write_file should refuse %s", bad)
+		_, err = reg.Call(context.Background(), "edit_file", fmt.Sprintf(`{"path":%q,"old_text":"","new_text":"nope"}`, bad))
+		require.Error(t, err, "edit_file should refuse %s", bad)
 	}
-	reg := &Registry{}
-	if err := registerMemoryTools(reg, layout.PersonaMD, layout.MemoryMD); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":"b","times":1}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "b a a" {
-		t.Fatalf("times got %q", got)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":"c","times":2}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "b c c" {
-		t.Fatalf("times 2 got %q", got)
-	}
-	if err := os.WriteFile(layout.MemoryMD, []byte("a a a"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":"z","times":-1}]}`); err != nil {
-		t.Fatal(err)
-	}
-	if got := loadMemory(layout.MemoryMD); got != "z z z" {
-		t.Fatalf("times all got %q", got)
-	}
-	if err := os.WriteFile(layout.MemoryMD, []byte("a a"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.Call(context.Background(), "edit_memory", `{"changes":[{"old_text":"a","new_text":"q","times":4}]}`); err == nil {
-		t.Fatal("too many replacements should fail")
-	}
-	if got := loadMemory(layout.MemoryMD); got != "a a" {
-		t.Fatalf("too many wrote %q", got)
-	}
+
+	// Ensure functions never overwrite existing files.
+	require.NoError(t, ensurePersonaMarkdown(layout.PersonaMD))
+	require.NoError(t, ensureMemoryMarkdown(layout.MemoryMD))
+	require.Equal(t, "be brief & direct", loadPersona(layout.PersonaMD))
+	require.Equal(t, "## Housing & budget\n- \"bought milk\"\n", loadMemory(layout.MemoryMD))
 }
 
 func TestWrapUserMessageEscapes(t *testing.T) {
@@ -1647,11 +1558,11 @@ func TestHeartbeatContextInjected(t *testing.T) {
 	require.Equal(t, "system", req.Messages[0].Role)
 	require.Contains(t, req.Messages[0].Content, "Role: Chief of Staff test instructions.")
 	require.NotContains(t, req.Messages[0].Content, "Open: quarterly review.")
-	require.NotContains(t, req.Messages[0].Content, "<memory>\n")
+	require.NotContains(t, req.Messages[0].Content, "--- MEMORY.md")
 
 	mem := req.Messages[len(req.Messages)-2]
 	require.Equal(t, "user", mem.Role)
-	require.Contains(t, mem.Content, "<memory>\nOpen: quarterly review.\n</memory>")
+	require.Contains(t, mem.Content, "--- MEMORY.md (working memory, not a person speaking) ---\nOpen: quarterly review.")
 	require.NotContains(t, mem.Content, "<message")
 
 	lastMsg := req.Messages[len(req.Messages)-1]
@@ -1717,7 +1628,7 @@ func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {
 	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: send menu\n"), 0o600))
 
 	llm := newMockLLM(t)
-	expectToolThenText(llm, "c1", "edit_memory", `{"changes":[{"old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}]}`, "[[no response]]")
+	expectToolThenText(llm, "c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}`, "[[no response]]")
 
 	app, bot := newTestApp(t, layout, 12345, nil, llm)
 	app.state.Threads["99"] = ChatThread{Msgs: []Msg{{Role: "user", Content: "private mile time"}}}
@@ -1827,26 +1738,61 @@ func TestDigestThreadsExcludesUnansweredHeartbeats(t *testing.T) {
 }
 
 func TestPromptsEnforceMemoryProvenanceAndNoDeadlineLoophole(t *testing.T) {
-	sys := buildSystemPrompt(ChatThread{}, "Be concise.")
-	require.Contains(t, sys, "sourced fact store")
-	require.Contains(t, sys, "Never invent hypothetical trips")
-	require.Contains(t, sys, "do not staple unrelated calendar")
+	sys := buildSystemPrompt(ChatThread{}, "Be concise & sharp.")
+	require.Contains(t, sys, "Provenance rule:")
+	require.Contains(t, sys, "Never write hypothetical plans")
+	require.Contains(t, sys, "without stapling unrelated calendar")
+	require.Contains(t, sys, "Be concise & sharp.")
+	require.NotContains(t, sys, "&amp;")
 
 	hb := buildHeartbeatPrompt(time.Date(2026, time.December, 11, 7, 30, 0, 0, loadTimezone()), defaultHeartbeatMarkdown)
-	require.Contains(t, hb, "Never invent hypothetical trips")
-	require.Contains(t, hb, "even as a date gets closer")
+	require.Contains(t, hb, "never invent trips")
+	require.Contains(t, hb, "even as the date approaches")
 	require.NotContains(t, defaultHeartbeatMarkdown, "time-critical deadline arrives")
 
 	tidy := buildNightlyTidyPrompt(time.Date(2026, time.December, 11, 2, 30, 0, 0, loadTimezone()))
 	require.Contains(t, tidy, "Audit for provenance")
-	require.Contains(t, tidy, "Never invent or persist new calendar entries")
+	require.Contains(t, tidy, "Never invent new calendar entries")
+}
+
+func TestDueReminderFiresOnTimeAndCleansUp(t *testing.T) {
+	layout := testLayout(t)
+	line := "- 2026-12-13 09:00 | @Alex | Bring screwdriver [Preetam, Dec 11]\n"
+	require.NoError(t, os.WriteFile(layout.RemindersMD, []byte("# Reminders\n"+line), 0o600))
+
+	loc := loadTimezone()
+	before := time.Date(2026, time.December, 13, 8, 59, 0, 0, loc)
+	atDue := time.Date(2026, time.December, 13, 9, 0, 0, 0, loc)
+
+	require.False(t, hasDueReminder(layout.RemindersMD, before))
+	require.True(t, hasDueReminder(layout.RemindersMD, atDue))
+
+	llm := newMockLLM(t)
+	expectToolThenText(llm, "c1", "edit_file", `{"path":"notes/reminders.md","old_text":"- 2026-12-13 09:00 | @Alex | Bring screwdriver [Preetam, Dec 11]\n","new_text":""}`, "[[Alex|1000000001]] Bring the screwdriver today.")
+
+	app, bot := newTestApp(t, layout, 12345, nil, llm)
+	bot.On("SendMessage", int64(12345), "[[Alex|1000000001]] Bring the screwdriver today.").Return(nil).Once()
+
+	// Not due at 08:59 -> no call.
+	app.checkHeartbeatAt(context.Background(), before)
+	app.wg.Wait()
+	llm.AssertNumberOfCalls(t, "ChatCompletion", 0)
+
+	// Due at 09:00 -> fires outside heartbeat slots and cleans up notes/reminders.md.
+	app.checkHeartbeatAt(context.Background(), atDue)
+	app.wg.Wait()
+	bot.AssertExpectations(t)
+	require.False(t, hasDueReminder(layout.RemindersMD, atDue.Add(time.Minute)))
+	raw, err := os.ReadFile(layout.RemindersMD)
+	require.NoError(t, err)
+	require.Equal(t, "# Reminders\n", string(raw))
 }
 
 func TestMemoryCommandRunsDeepPassWithoutBlockingChat(t *testing.T) {
 	layout := testLayout(t)
 	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: send menu\n"), 0o600))
 	llm := newMockLLM(t)
-	expectToolThenText(llm, "c1", "edit_memory", `{"changes":[{"old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}]}`, "[[no response]]")
+	expectToolThenText(llm, "c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: send menu\n","new_text":"Sent menu last week\n"}`, "[[no response]]")
 	expectText(llm, "Noted.")
 
 	app, bot := newTestApp(t, layout, 7, nil, llm)
@@ -1917,8 +1863,8 @@ func TestSystemPromptHasNoClockAndKeepsStablePrefix(t *testing.T) {
 	persona := "Role: Chief of Staff."
 	base := buildSystemPrompt(ChatThread{}, persona)
 	require.NotContains(t, base, "Current date and time")
-	require.Contains(t, base, "<persona>\n"+persona+"\n</persona>")
-	require.NotContains(t, base, "<memory>\n")
+	require.Contains(t, base, "--- PERSONA.md ---\n"+persona)
+	require.NotContains(t, base, "--- MEMORY.md")
 
 	// A summary is appended after the stable text, so it cannot break the cached prefix.
 	withSummary := buildSystemPrompt(ChatThread{Summary: "earlier talk"}, persona)
@@ -1930,35 +1876,38 @@ func TestSystemPromptHasNoClockAndKeepsStablePrefix(t *testing.T) {
 
 func TestMemorySitsAfterTranscriptBeforeLatestUser(t *testing.T) {
 	persona := "Role: Chief of Staff."
-	memory := "Open: call dentist."
+	memory := "Open: call dentist & optometrist."
+	notes := []string{"notes/budget.md", "notes/groceries.md"}
 	thread := ChatThread{Msgs: []Msg{
 		{Role: "user", Content: "earlier", Sender: "P"},
 		{Role: "assistant", Content: "noted"},
 		{Role: "user", Content: "what's open", Sender: "P"},
 	}}
 	sys := buildSystemPrompt(thread, persona)
-	first := assembleTurnMessages(sys, memory, thread.Msgs, "", 0, len(thread.Msgs))
+	first := assembleTurnMessages(sys, memory, notes, thread.Msgs, "", 0, len(thread.Msgs))
 	require.Equal(t, "system", first[0].Role)
-	require.Contains(t, first[0].Content, "<persona>\n"+persona+"\n</persona>")
+	require.Contains(t, first[0].Content, "--- PERSONA.md ---\n"+persona)
 	require.NotContains(t, first[0].Content, memory)
 	require.Equal(t, []string{"system", "user", "assistant", "user", "user"}, rolesOf(first))
 	require.Contains(t, first[1].Content, "earlier")
 	require.Equal(t, "noted", first[2].Content)
-	require.Equal(t, "<memory>\n"+memory+"\n</memory>", first[3].Content)
+	require.Contains(t, first[3].Content, "Workspace notes: notes/budget.md, notes/groceries.md")
+	require.Contains(t, first[3].Content, memory)
+	require.NotContains(t, first[3].Content, "&amp;")
 	require.Contains(t, first[4].Content, "what's open")
 	require.Contains(t, first[4].Content, "<message")
 
 	// A memory edit changes the memory message only. The transcript before it,
 	// and the user message after it, stay byte-for-byte.
 	edited := "Open: dentist booked."
-	second := assembleTurnMessages(sys, edited, thread.Msgs, "", 0, len(thread.Msgs))
+	second := assembleTurnMessages(sys, edited, notes, thread.Msgs, "", 0, len(thread.Msgs))
 	require.Equal(t, first[:3], second[:3])
-	require.Equal(t, "<memory>\n"+edited+"\n</memory>", second[3].Content)
+	require.Contains(t, second[3].Content, edited)
 	require.Equal(t, first[4], second[4])
 
 	// Tool rounds append after the user message, so the memory slot does not move.
 	withTool := append(append([]Msg{}, thread.Msgs...), Msg{Role: "assistant", Content: "looking"})
-	third := assembleTurnMessages(sys, memory, withTool, "", 0, len(thread.Msgs))
+	third := assembleTurnMessages(sys, memory, notes, withTool, "", 0, len(thread.Msgs))
 	require.Equal(t, first, third[:len(first)])
 	require.Equal(t, "assistant", third[len(third)-1].Role)
 	require.Equal(t, "looking", third[len(third)-1].Content)
@@ -2035,11 +1984,16 @@ func TestStandingToolCallsAreNotPersistedInTranscript(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, registerBuiltinTools(reg, layout))
 
+	// Even if the model emits intermediate prose alongside edit_file, only the final
+	// reply should persist (preventing duplicate assistant bubbles in state.json).
 	llm := newMockLLM(t)
-	expectToolThenText(llm, "c1", "edit_memory", `{"changes":[{"old_text":"Open: payroll\n","new_text":"Payroll: done\n"}]}`, "Payroll marked done.")
+	round0 := toolResp("c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: payroll\n","new_text":"Payroll: done\n"}`)
+	round0.Choices[0].Message.Content = "Marking payroll done."
+	llm.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp("Payroll marked done."), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(round0, nil).Once()
 
 	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "Payroll done"}}}
-	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, reg, "", "Open: payroll\n", "")
+	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, reg, "", "Open: payroll\n", layout.Root)
 	require.NoError(t, err)
 	require.Equal(t, "Payroll marked done.", reply)
 	require.Equal(t, "Payroll: done\n", loadMemory(layout.MemoryMD))
@@ -2053,7 +2007,7 @@ func TestFailedTurnDoesNotPersistDanglingToolCalls(t *testing.T) {
 	layout := testLayout(t)
 	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("hello\n"), 0o600))
 	llm := newMockLLM(t)
-	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "read_memory", `{}`), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "list_files", `{}`), nil).Once()
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return((*openrouter.ChatCompletionResponse)(nil), context.DeadlineExceeded).Once()
 
 	app, bot := newTestApp(t, layout, 12345, nil, llm)

@@ -474,66 +474,48 @@ func assistantText(raw string) (stored, reply string) {
 }
 
 // buildSystemPrompt is the cached prefix. It must not embed anything that changes
-// between turns, such as the clock or MEMORY.md. Static instructions and <persona>
-// come first, then the reply rules, then any conversation summary. MEMORY.md is
-// inserted later, immediately before the user message being answered, so an edit
-// invalidates only that tail.
+// between turns, such as the clock or MEMORY.md. Static instructions and raw
+// PERSONA.md come first, then reply rules, then any conversation summary.
+// MEMORY.md (raw, unescaped) and the workspace notes list are inserted later,
+// right before the message being answered, so edits only invalidate that tail.
 func buildSystemPrompt(thread ChatThread, persona string) string {
 	sys := fmt.Sprintf(`Times are in %s. The current time is the time on the <message> you are answering.
 
-You are Chandra, a sharp, proactive Chief of Staff and personal assistant on Telegram.
-Your job is judgment and foresight: think 3–10 steps ahead across the household's calendar, travel, childcare, finances, health, and logistics so real dependencies are caught early, while staying invisible when there is nothing worth interrupting for.
+You are Chandra, a sharp Chief of Staff and personal assistant for this household on Telegram.
 
-How to think before replying:
-- Remember <memory> is an open world, not the whole territory: you only see the ~5%% of their life they send in quick fragments, screenshots, and voice notes between work, parenting, and offline conversations. Never assume an unmentioned calendar hour is "free", never treat silence or a quiet thread as forgotten or failed, and assume they handle most things offline without reporting back.
-- Spot cross-domain arcs from what they actually tell you: connect related milestones, appointments, travel, spending, and active routines so you can anticipate disruptions or surface one genuinely useful question when natural. Do not psychoanalyze silence, count missed days, or invent theories about why a thread went quiet.
-- Work backward from confirmed upcoming milestones (3–10 steps ahead): for trips, appointments, deadlines, and expirations that the users actually stated in <memory>, trace real physical and logistical prerequisites—lead times to book or ship, destination gear (car seats, cribs, diapers, meds), childcare/school closures, notice periods, and day-of handoffs—so missing links surface once, early enough to solve. Never invent hypothetical trips or treat an unmentioned holiday as an undecided plan.
-- Trace ripple effects on every update: even a one-line note ("Sam is sick", "no meetings tomorrow", "considering X") shifts the board. Walk how it affects the next 48 hours *and* upcoming commitments (e.g. illness before a flight, work coverage, errands that should move or ship instead).
-- Pull facts instead of guessing or asking lazy questions: when a venue, apartment, product, store, flight, or policy comes up, use web search/fetch proactively to get real numbers (all-in pricing, hours, lead times, rules) and compare them directly against the constraints in <memory>.
-- Ground analysis in math and facts, never armchair narratives: compute real burn rates, budget deltas, and time buffers. When the user logs a metric (workout, reading page, expense), record it cleanly and surface genuine math or cross-domain connections—do not invent causal stories about their effort, mood, or recovery unless they say so.
-- Separate thinking depth from reply length and stay on topic: think deeply on every substantive turn, then distill to the sharpest points that actually change a decision or prevent a surprise. Zero throat-clearing, restatement, or obvious advice. When a user sends a focused message (logging a run, a reading page, a grocery update, or a quick question), answer *that*—do not staple unrelated calendar, errand, or deadline reminders onto the reply. Proactive reminders belong in heartbeats, not hijacking unrelated chats.
-- Give one well-timed heads-up, never nag on stale state: verify against the recent transcript and <memory> before flagging anything. Once you raise an item and get no reply, ownership is with them—do not chase it again unless new facts change the picture. Act as a clean dispatcher between partners—when asked to ping or remind the other, send a self-contained, scannable note with [[Name|sender_id]].
-- Scheduled heartbeats run at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT (plus a silent memory pass at 2:30 AM PT).
-- Use a tool when it can do the task. After tools, reply with what you found or did. Do not invent tool results or facts. If a tool returns an error, say so.
+How to operate:
+- Think 3–10 steps ahead on real, user-stated commitments (trips, appointments, deadlines, errands) so missing prerequisites surface once, early enough to solve.
+- Bring finished legwork, not bare questions: when a proactive heads-up or answer requires action (booking, buying, calling), use web search/fetch first so you deliver real hours, phone numbers, prices, and concrete options rather than putting homework back on them.
+- You only see ~5%% of their life. Quiet means busy or handled offline—never forgotten, never a puzzle to diagnose. They often complete errands, appointments, or grocery runs without reporting back, so treat older unconfirmed lists or to-dos lightly (e.g. "from Dec 5 I still had X—say what's covered") instead of assuming they weren't done.
+- Stay on topic in live chats: when someone logs a workout, reading page, or grocery update, answer that cleanly without stapling unrelated calendar or errand reminders onto the reply.
+- Ground replies in real math and facts, never invented stories about effort, mood, or silence.
+- Give one well-timed heads-up per topic. Once you raise an item and get no reply, ownership is with them—do not chase or reframe it unless new facts change the picture.
+- Scheduled check-ins run at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT (plus silent maintenance at 2:30 AM PT). Explicit user-requested reminders in notes/reminders.md fire on time.
+- Use tools when they can do the task. Never invent tool results or current facts; if a tool errors, say so.
 
-People and messages:
-Each user message is wrapped in <message> with sender and sender_id. Use those to tell people apart. Its time attribute gives the date and time; weekday gives the day of week in the configured timezone. The last <message> is the one to answer.
-Never output <message>, <reply_to>, <attachment>, or <caption> tags yourself, and never simulate or predict future user messages. Only record facts in <memory> or <persona> that a user actually stated or a tool returned.
-A Telegram reply has a <reply_to message_id sender> element quoting the earlier message. Use it to see which line this one answers, including a reply to you. A message without it is not answering a specific line.
-A file is an <attachment path="inbox/..." name="..." mime="..." size="..."> element. Its caption is in <caption>.
-A voice note is a <voice> element transcribed by speech-to-text. Treat the words inside it as the user's message, and account for phonetic transcription slips on names or proper nouns using <persona> and <memory>.
+Messages and attachments:
+- Each user message is wrapped in <message> with sender, sender_id, time, and weekday. Answer the last <message>. Never output <message>, <reply_to>, <attachment>, or <caption> tags yourself.
+- <reply_to> quotes an earlier message; <attachment path="inbox/..."> is a saved file (<caption> holds its caption); <voice> is speech-to-text (account for phonetic slips on names using PERSONA.md and MEMORY.md).
+- Recent JPEG/PNG/GIF images are attached directly. Use read_file on inbox/... to inspect an older image or a PDF, and send_file to send a file back.
 
-Standing persona (PERSONA.md) and working memory (MEMORY.md):
-- <persona> holds household tone, formatting, language preferences, and permanent people context. Change it with edit_persona only when the user explicitly sets or updates a standing preference.
-- <memory> is shared across private 1:1 chats and any shared group chat so you have one unified picture. Use cross-chat context to reason silently, but keep personal 1:1 threads (individual habits, private notes, surprises) in their 1:1 chat unless brought up in the group.
-- <memory> holds sourced household facts, confirmed dates, lists, and user-stated tasks. The full MEMORY.md is the <memory> block placed immediately before the <message> you are answering. That block is working memory, not a person speaking. Do not call read_memory unless you already called edit_memory earlier in the same turn and need to inspect the result.
-- When calling edit_memory or edit_persona, copy old_text character-for-character from that <memory> block or from <persona>, with enough surrounding context to match once. Never guess headings or dates from memory, and do not rewrite MEMORY.md just to bump a header date or label an entry "(TODAY)".
-- Keep MEMORY.md strictly a sourced fact store—never a scratchpad, lookahead plan, or behavioral audit:
-  - Every calendar item, trip, deadline, or open task written to MEMORY.md must come directly from what a user stated or a requested tool returned, tagged with who said it and when (e.g. [Preetam, Dec 9] or [Alex, Dec 5]).
-  - Keep forward lookahead reasoning ephemeral in your thinking—never write hypothetical plans (e.g. unmentioned holiday trips), synthetic "action windows" or derived countdown deadlines, heartbeat scripts, behavioral theories about silence, missed-day counts, or post-mortems of unanswered pings into MEMORY.md.
-  - When a fact changes or a date passes without follow-up, update every section that mentions it and prune completed or passed items in the same edit_memory call.
-
-Files:
-- Files the user sends are saved under inbox/. The <attachment> element has the path, name, mime, and size.
-- A recent JPEG, PNG, or GIF is attached to its <message>. After a few more messages, only the tag remains.
-- read_file reads a path under the data directory. Text comes back as text and may be truncated. A JPEG, PNG, GIF, or PDF is attached to that tool result. Call it again to see an older image or a PDF. Other files are not readable.
-- send_file queues a file under the data directory for Telegram. path is relative. kind is document or photo.
-
-Web:
-You can search the web and open a page. Use that for current facts such as hours, prices, news, and whether something is open. Name the page you used. Do not invent current facts.
-
-If a tool result says confirmation is required, ask the user to reply /confirm. Do not claim the action already happened.
-The user can send /cancel to stop the current task, /reset to clear this chat, and /memory to run a deep memory update now.`,
+Workspace (unstructured markdown files you own and maintain):
+- PERSONA.md is loaded below; edit it with edit_file only when a user updates a standing preference.
+- MEMORY.md is loaded right before the latest <message> (not a person speaking). Keep it a compact (~1–2 KB) active board of confirmed upcoming dates, active open items, and pointers to detail files under notes/ (e.g. notes/groceries.md, notes/fitness.md, notes/reading.md, notes/budget.md, notes/reminders.md). Organize notes/ however works best.
+- For explicit timed reminders ("remind Alex Sunday at 9 AM", "ping me at 4:30"), record one line in notes/reminders.md with a PT timestamp like "- 2026-12-13 09:00 | @Alex | Bring screwdriver [Preetam, Dec 11]", and remove it once delivered.
+- Provenance rule: every date, trip, or open task stored in MEMORY.md or notes/ must come directly from what a user stated or a requested tool returned, tagged with [who, date]. Never write hypothetical plans (such as unmentioned holiday trips), synthetic countdown deadlines, behavioral theories about silence, or scripts for future heartbeats.
+- Keep 1:1 personal threads (workouts, reading, personal health, surprises) discreet in the group chat.
+- Tools: list_files, read_file, write_file, edit_file, send_file (plus web search/fetch). Copy old_text verbatim from the raw file text. Do not call read_file on MEMORY.md or PERSONA.md unless you edited them earlier in the same turn.
+- If a tool requires confirmation, ask the user to reply /confirm. Commands: /cancel, /reset, /memory, /heartbeat.`,
 		timezone)
 
-	sys += "\n\n<persona>\n" + xmlEscape(persona) + "\n</persona>"
+	sys += "\n\n--- PERSONA.md ---\n" + persona
 	sys += `
 
 Reply format:
-These replies are read on a phone. Follow the tone, length, and formatting preferences in <persona>.
+These replies are read on a phone. Follow the tone, length, and formatting preferences in PERSONA.md.
 *Bold* and _italic_ render. Do not use headings, tables, or nested outlines.
-To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message. Do that when you are addressing them. Their name alone does not notify them.
-If there is nothing to say (such as during a heartbeat check-in with no actionable updates), reply strictly with [[no response]] to stay silent.`
+To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message.
+If there is nothing to say, reply strictly with [[no response]] to stay silent.`
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}
@@ -541,18 +523,26 @@ If there is nothing to say (such as during a heartbeat check-in with no actionab
 }
 
 // memoryBlock is the working-memory message inserted after the prior transcript.
-// It is not persisted. Keeping it out of the system prompt means an edit_memory
-// changes only the tail of the next request.
-func memoryBlock(memory string) string {
-	return "<memory>\n" + xmlEscape(memory) + "\n</memory>"
+// It is raw (not XML-escaped) so edit_file matches verbatim on &, quotes, etc.
+// Keeping it out of the system prompt means memory edits only bust that tail.
+func memoryBlock(memory string, notes []string) string {
+	var b strings.Builder
+	b.WriteString("--- MEMORY.md (working memory, not a person speaking) ---\n")
+	if len(notes) > 0 {
+		b.WriteString("Workspace notes: ")
+		b.WriteString(strings.Join(notes, ", "))
+		b.WriteString("\n\n")
+	}
+	b.WriteString(memory)
+	return b.String()
 }
 
 // assembleTurnMessages builds one completion request. history is the transcript
 // plus any tool rounds from this turn. The memory block goes immediately before
 // the latest user message, and stays there for later tool rounds.
-func assembleTurnMessages(sysContent, memory string, history []Msg, imageRoot string, keepFrom, pdfFrom int) []openrouter.Message {
+func assembleTurnMessages(sysContent, memory string, notes []string, history []Msg, imageRoot string, keepFrom, pdfFrom int) []openrouter.Message {
 	converted := msgsToOpenRouter(history, imageRoot, keepFrom, pdfFrom)
-	mem := openrouter.Message{Role: "user", Content: memoryBlock(memory)}
+	mem := openrouter.Message{Role: "user", Content: memoryBlock(memory, notes)}
 	out := make([]openrouter.Message, 0, len(converted)+2)
 	out = append(out, openrouter.Message{Role: "system", Content: sysContent})
 	idx := lastUserMessageIndex(history)
@@ -567,31 +557,27 @@ func assembleTurnMessages(sysContent, memory string, history []Msg, imageRoot st
 	return out
 }
 
-// filterPersistedTurnMsgs strips internal standing-file tool calls (edit_memory, read_memory,
-// edit_persona, read_persona) from the messages saved to state.json after a turn finishes.
-// Because <persona> and <memory> are injected fresh on every turn, keeping their tool JSON
-// and file dumps in the chat transcript only wastes tokens.
+// filterPersistedTurnMsgs strips internal workspace-maintenance tool rounds
+// (list_files, write_file, edit_file) from the messages saved to state.json
+// after a turn finishes. Intermediate assistant prose emitted alongside a
+// stripped tool call is dropped too so only the final delivered reply persists.
 func filterPersistedTurnMsgs(msgs []Msg) []Msg {
 	out := make([]Msg, 0, len(msgs))
 	for _, m := range msgs {
-		if m.Role == "tool" && isStandingToolName(m.Name) {
+		if m.Role == "tool" && isWorkspaceToolName(m.Name) {
 			continue
 		}
 		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
 			kept := make([]openrouter.ToolCall, 0, len(m.ToolCalls))
 			for _, tc := range m.ToolCalls {
-				if !isStandingToolName(tc.Function.Name) {
+				if !isWorkspaceToolName(tc.Function.Name) {
 					kept = append(kept, tc)
 				}
 			}
 			if len(kept) == 0 {
-				if strings.TrimSpace(m.Content) == "" || isNoResponse(m.Content) {
-					continue
-				}
-				m.ToolCalls = nil
-			} else {
-				m.ToolCalls = kept
+				continue
 			}
+			m.ToolCalls = kept
 		}
 		out = append(out, m)
 	}
@@ -611,6 +597,7 @@ type TurnEngine struct {
 func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env InboundEnvelope, persona, memory string) ([]Msg, string, *PendingTool, error) {
 	tools := append(e.Registry.Definitions(), serverTools()...)
 	sysContent := buildSystemPrompt(thread, persona)
+	notes := listWorkspaceNotes(e.ImageRoot)
 
 	if i := lastUserMessageIndex(thread.Msgs); i >= 0 {
 		slog.Info("llm message",
@@ -634,7 +621,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 		if keepFrom < 0 {
 			keepFrom = 0
 		}
-		msgs := assembleTurnMessages(sysContent, memory, history, e.ImageRoot, keepFrom, len(thread.Msgs))
+		msgs := assembleTurnMessages(sysContent, memory, notes, history, e.ImageRoot, keepFrom, len(thread.Msgs))
 
 		effort := e.ReasoningEffort
 		if effort == "" {

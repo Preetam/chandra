@@ -31,9 +31,11 @@ type DataLayout struct {
 	Root           string
 	State          string
 	Inbox          string
+	Notes          string
 	PersonaMD      string
 	MemoryMD       string
 	HeartbeatMD    string
+	RemindersMD    string
 	PersonaBackups string
 	MemoryBackups  string
 }
@@ -44,16 +46,21 @@ func DefaultDataLayout() DataLayout {
 		Root:           root,
 		State:          filepath.Join(root, "state.json"),
 		Inbox:          filepath.Join(root, "inbox"),
+		Notes:          filepath.Join(root, "notes"),
 		PersonaMD:      filepath.Join(root, "PERSONA.md"),
 		MemoryMD:       filepath.Join(root, "MEMORY.md"),
 		HeartbeatMD:    filepath.Join(root, "HEARTBEAT.md"),
+		RemindersMD:    filepath.Join(root, "notes", "reminders.md"),
 		PersonaBackups: filepath.Join(root, "backups", "persona"),
 		MemoryBackups:  filepath.Join(root, "backups", "memory"),
 	}
 }
 
 func (d DataLayout) EnsureDirs() error {
-	for _, dir := range []string{d.Root, d.Inbox} {
+	for _, dir := range []string{d.Root, d.Inbox, d.Notes} {
+		if dir == "" {
+			continue
+		}
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}

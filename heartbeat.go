@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,7 +15,10 @@ import (
 
 const (
 	heartbeatCheckInterval = 1 * time.Minute
+	reminderCooldown       = 10 * time.Minute
 )
+
+var reminderTimeRe = regexp.MustCompile(`\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\b`)
 
 const defaultHeartbeatMarkdown = `# Heartbeat checkpoints
 
@@ -79,16 +83,29 @@ Current time: %s
 %s
 </heartbeat>
 
-Review <persona>, <memory>, the recent conversation, and the slot focus above as Chief of Staff:
-1. Think deeply (3–10 steps ahead) strictly from confirmed, user-stated facts in <memory>. Check whether a real dependency, collision, or lead-time window on an actual upcoming milestone requires attention right now. Never invent hypothetical trips or treat unmentioned holidays as pending decisions.
-2. One heads-up per topic: check recent messages first. If you already raised an item and nobody replied, drop it—do not repeat, reframe, or re-escalate it in a later heartbeat even as a date gets closer, unless the user replied or brought up new facts.
-3. Respect the open world: assume unconfirmed past items were handled offline unless the user says otherwise. Never ping just to ask for a status update on something they didn't report back on, and never use a heartbeat for small talk or standalone vocabulary words.
-4. Do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 2:30 AM memory pass.
-5. Silence is the strong default. Earn attention by speaking only when a message genuinely prevents a surprise on a real commitment; otherwise reply strictly with [[no response]].`, timeStr, heartbeat)
+Review PERSONA.md, MEMORY.md (already loaded above), recent messages, and the slot focus above as Chief of Staff. Read notes/ only if needed.
+1. Speak up ONLY when a confirmed, user-stated upcoming milestone (within 24–48h, or a genuine booking/prep dependency) has not been raised yet and a heads-up truly prevents a scramble.
+2. Bring finished legwork, not bare questions: if an action is needed (booking, buying, calling), use web search/fetch first so your message delivers actual hours, phone numbers, prices, or concrete options ready to act on.
+3. Respect the ~5%% open world: assume they handle most errands, groceries, and past items offline without reporting back. Never proactively nag on grocery lists, routine errands, or unconfirmed status checks, and never invent trips or treat unmentioned holidays as pending decisions.
+4. Stay silent (reply strictly [[no response]]) when nothing confirmed needs attention right now, or when you already raised the same item unanswered—never repeat or reframe an unanswered ping even as the date approaches. Do not call edit_file on daytime heartbeats just to bump dates.`, timeStr, heartbeat)
 }
 
 func buildHeartbeatTranscriptMarker(now time.Time) string {
 	return fmt.Sprintf("[Heartbeat check-in] Current time: %s", now.Format("Monday, Jan 02, 2006 15:04 MST"))
+}
+
+func buildReminderPrompt(now time.Time, reminders string) string {
+	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
+	return fmt.Sprintf(`[Due reminder check]
+Current time: %s
+
+--- notes/reminders.md ---
+%s
+
+One or more explicit reminders in notes/reminders.md appear due now.
+1. Deliver any reminder whose scheduled time is at or before the current time, concisely and pinging the named person with [[Name|sender_id]] if applicable.
+2. Remove every delivered (or clearly stale/already-passed) line from notes/reminders.md using edit_file so it never fires again.
+3. If nothing is actually due right now, reply strictly [[no response]].`, timeStr, reminders)
 }
 
 func buildNightlyTidyPrompt(now time.Time) string {
@@ -96,12 +113,43 @@ func buildNightlyTidyPrompt(now time.Time) string {
 	return fmt.Sprintf(`[Nightly memory maintenance]
 Current time: %s
 
-This is your silent 2:30 AM pass to keep MEMORY.md strictly accurate, sourced, and lean. Recent human conversations from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
-1. Reconcile sourced facts: check recent human messages against <memory>. Update anything completed, decided, or changed everywhere it appears, and tag new facts, dates, or tasks with who said them and when (e.g. [Preetam, Dec 9]).
-2. Prune passed dates and dead weight: drop past calendar entries, finished errands, and old research. If a past date or to-do went unreported, assume it was handled offline and drop it instead of keeping an "unreported" post-mortem.
-3. Audit for provenance and remove self-authored noise: delete any unsourced speculation, hypothetical plans nobody asked for (such as unmentioned holiday trips), synthetic "action windows" or derived countdown deadlines, heartbeat scripts, response-rate analyses, missed-day counts, or theories about silence.
-4. Never invent or persist new calendar entries, hypothetical plans, or derived deadlines during this pass—forward lookahead reasoning stays ephemeral at turn or heartbeat time, not written back into MEMORY.md.
-5. Use edit_memory only if MEMORY.md actually needs updates, then reply strictly with [[no response]].`, timeStr)
+This is your silent 2:30 AM pass to keep MEMORY.md and notes/ accurate, sourced, and lean. Recent human conversations from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
+1. Reconcile sourced facts: check recent human messages against MEMORY.md and notes/. Update anything completed, decided, or changed everywhere it appears, tagging new facts, dates, or tasks with [who, date].
+2. Prune passed dates and stale one-off items: assume unreported past calendar entries, errands, and week-old grocery/shopping runs were handled offline and drop them instead of keeping "unreported" post-mortems.
+3. Keep MEMORY.md compact (~1–2 KB): move bulky reference details (groceries, reading queue, fitness history, budget tables, vendor numbers) into notes/<topic>.md and keep concise pointers in MEMORY.md.
+4. Audit for provenance: delete any unsourced speculation, hypothetical plans nobody mentioned (such as unmentioned holiday trips), synthetic countdown deadlines, heartbeat scripts, missed-day counts, or theories about silence. Never invent new calendar entries or derived deadlines.
+5. Call edit_file/write_file only if changes are actually needed, then reply strictly with [[no response]].`, timeStr)
+}
+
+// hasDueReminder reports whether notes/reminders.md contains any non-heading
+// line with a PT timestamp (YYYY-MM-DD HH:MM) at or before now.
+func hasDueReminder(path string, now time.Time) bool {
+	if path == "" {
+		return false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return false
+	}
+	loc := now.Location()
+	for _, line := range strings.Split(string(b), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		m := reminderTimeRe.FindStringSubmatch(trimmed)
+		if len(m) < 2 {
+			continue
+		}
+		due, err := time.ParseInLocation("2006-01-02 15:04", m[1], loc)
+		if err != nil {
+			continue
+		}
+		if !due.After(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func isHeartbeatMarker(m Msg) bool {
@@ -157,6 +205,9 @@ func (a *app) checkHeartbeat(ctx context.Context) {
 }
 
 func (a *app) checkHeartbeatAt(ctx context.Context, now time.Time) {
+	if a.checkDueRemindersAt(now) {
+		return
+	}
 	if isNightlyTidySlot(now.Hour(), now.Minute()) {
 		a.checkNightlyTidyAt(now)
 		return
@@ -195,6 +246,136 @@ func (a *app) checkHeartbeatAt(ctx context.Context, now time.Time) {
 
 	a.launchHeartbeatLocked(chatKey, primaryChat, now)
 	a.mu.Unlock()
+}
+
+func (a *app) checkDueRemindersAt(now time.Time) bool {
+	if !hasDueReminder(a.layout.RemindersMD, now) {
+		return false
+	}
+	a.mu.Lock()
+	primaryChat := a.primaryChatID
+	if primaryChat == 0 {
+		a.mu.Unlock()
+		return false
+	}
+	if !a.lastReminderAt.IsZero() && now.Sub(a.lastReminderAt) < reminderCooldown {
+		a.mu.Unlock()
+		return false
+	}
+	chatKey := strconv.FormatInt(primaryChat, 10)
+	if _, busy := a.runs[chatKey]; busy {
+		a.mu.Unlock()
+		return false
+	}
+	a.lastReminderAt = now
+	a.launchReminderLocked(chatKey, primaryChat, now)
+	a.mu.Unlock()
+	return true
+}
+
+func (a *app) launchReminderLocked(chatKey string, chatID int64, now time.Time) {
+	ctx, cancel := context.WithCancel(a.root)
+	gen := a.gen[chatKey]
+	a.runs[chatKey] = &chatRun{cancel: cancel, gen: gen, heartbeat: true}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer cancel()
+		a.runReminderTurn(ctx, chatKey, chatID, gen, now)
+
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if cur, ok := a.runs[chatKey]; ok && cur.gen == gen {
+			delete(a.runs, chatKey)
+		}
+		if a.gen[chatKey] != gen {
+			return
+		}
+		q := a.queues[chatKey]
+		if len(q) == 0 {
+			delete(a.queues, chatKey)
+			return
+		}
+		next := q[0]
+		a.queues[chatKey] = q[1:]
+		a.launchLocked(chatKey, next)
+	}()
+}
+
+func (a *app) runReminderTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
+	reminders := loadMarkdownFile(a.layout.RemindersMD, "notes/reminders.md")
+	if reminders == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.gen[chatKey] != gen {
+		a.mu.Unlock()
+		return
+	}
+	thread := a.state.getOrInitThread(chatKey)
+	snapshot := thread
+	a.mu.Unlock()
+
+	turnCtx, turnCancel := context.WithTimeout(ctx, turnTimeout)
+	defer turnCancel()
+
+	prompt := buildReminderPrompt(now, reminders)
+	remMsg := Msg{
+		Role:    "user",
+		Content: prompt,
+		Sender:  "system",
+		ChatID:  chatID,
+		Time:    now.In(loadTimezone()).Format(time.RFC3339),
+	}
+	snapshot.Msgs = append(snapshot.Msgs, remMsg)
+
+	env := InboundEnvelope{
+		Timestamp: now,
+		ChatID:    chatID,
+		Sender:    "system",
+		Channel:   "reminder",
+	}
+	sink := &FileSink{}
+	turnCtx = WithFileSink(turnCtx, sink)
+	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
+	if err != nil || ctx.Err() != nil {
+		pending = nil
+	}
+	if !a.stillCurrent(chatKey, gen) {
+		return
+	}
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			logModelErr(err)
+		}
+		return
+	}
+	if isNoResponse(reply) {
+		slog.Info("reminder check completed silently")
+		return
+	}
+
+	a.mu.Lock()
+	if a.gen[chatKey] != gen {
+		a.mu.Unlock()
+		return
+	}
+	thread = a.state.getOrInitThread(chatKey)
+	remMsg.Content = fmt.Sprintf("[Reminder] Current time: %s", now.Format("Monday, Jan 02, 2006 15:04 MST"))
+	thread.Msgs = append(thread.Msgs, remMsg)
+	thread.Msgs = append(thread.Msgs, turnMsgs...)
+	if len(thread.Msgs) > maxTranscriptMsgs {
+		thread.Msgs = thread.Msgs[len(thread.Msgs)-maxTranscriptMsgs:]
+	}
+	thread.Pending = pending
+	a.state.Threads[chatKey] = thread
+	saveErr := a.layout.SaveState(a.state)
+	a.mu.Unlock()
+
+	if saveErr != nil {
+		slog.Error("save state", "err", saveErr.Error())
+	}
+	a.deliver(ctx, chatID, 0, reply, sink.Files())
 }
 
 func (a *app) checkNightlyTidyAt(now time.Time) {

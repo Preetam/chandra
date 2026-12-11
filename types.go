@@ -10,11 +10,10 @@ import (
 // State persists the Telegram offset and one transcript per chat.
 // The heartbeat fields are kept so an existing state.json still round-trips.
 type State struct {
-	Offset            int64                 `json:"offset"`
-	Threads           map[string]ChatThread `json:"threads"`
-	LastHeartbeatAt   int64                 `json:"last_heartbeat_at,omitempty"`
-	LastTidyAt        int64                 `json:"last_tidy_at,omitempty"`
-	LastWeeklyISOWeek string                `json:"last_weekly_iso_week,omitempty"`
+	Offset          int64                 `json:"offset"`
+	Threads         map[string]ChatThread `json:"threads"`
+	LastHeartbeatAt int64                 `json:"last_heartbeat_at,omitempty"`
+	LastTidyAt      int64                 `json:"last_tidy_at,omitempty"`
 }
 
 type ChatThread struct {

@@ -1826,6 +1826,22 @@ func TestDigestThreadsExcludesUnansweredHeartbeats(t *testing.T) {
 	require.NotContains(t, got, "Chat -200")
 }
 
+func TestPromptsEnforceMemoryProvenanceAndNoDeadlineLoophole(t *testing.T) {
+	sys := buildSystemPrompt(ChatThread{}, "Be concise.")
+	require.Contains(t, sys, "sourced fact store")
+	require.Contains(t, sys, "Never invent hypothetical trips")
+	require.Contains(t, sys, "do not staple unrelated calendar")
+
+	hb := buildHeartbeatPrompt(time.Date(2026, time.December, 11, 7, 30, 0, 0, loadTimezone()), defaultHeartbeatMarkdown)
+	require.Contains(t, hb, "Never invent hypothetical trips")
+	require.Contains(t, hb, "even as a date gets closer")
+	require.NotContains(t, defaultHeartbeatMarkdown, "time-critical deadline arrives")
+
+	tidy := buildNightlyTidyPrompt(time.Date(2026, time.December, 11, 2, 30, 0, 0, loadTimezone()))
+	require.Contains(t, tidy, "Audit for provenance")
+	require.Contains(t, tidy, "Never invent or persist new calendar entries")
+}
+
 func TestMemoryCommandRunsDeepPassWithoutBlockingChat(t *testing.T) {
 	layout := testLayout(t)
 	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: send menu\n"), 0o600))

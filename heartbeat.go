@@ -16,24 +16,15 @@ const (
 	heartbeatCheckInterval = 1 * time.Minute
 )
 
-const defaultHeartbeatMarkdown = `# Heartbeat checklist
+const defaultHeartbeatMarkdown = `# Heartbeat checkpoints
 
-Periodic reviews occur at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT.
-Your role is chief of staff: keep the bar high for interrupting. Silence is the default.
+Slot focuses (PT). Silence is the default; speak only when a confirmed fact in MEMORY.md warrants interrupting.
 
-## Checkpoints
-- **07:30 PT (Morning kickoff):** Surface today's schedule, time-critical handoffs, and any morning prep while everyone is up and primed.
-- **12:00 PT (Midday):** Check if any morning thread or errand needs a follow-up or unblocking.
-- **15:00 PT (Afternoon):** Check progress on key tracks, afternoon pickups, or pending decisions before end of workday.
-- **19:30 PT (Evening):** Flag unresolved items, car-load/packing prep for tonight, or loose ends for tomorrow.
-- **23:00 PT (Night):** One last look before bed. Tomorrow's first commitment, and anything that has to happen tonight. Do not repeat the 7:30 PM list.
-
-## Guidance
-- Verify against recent chat messages so you never nag about something already completed or already raised today.
-- If recent heartbeats went unanswered, do not repeat the same open item or send filler—wait until the user engages or a genuinely new, time-critical deadline arrives.
-- Never use a heartbeat just for small talk or a standalone vocabulary word.
-- If there is nothing meaningful or actionable requiring attention right now, reply strictly with:
-  [[no response]]
+- **07:30 PT (Morning):** Today's confirmed schedule, handoffs, and same-day prep.
+- **12:00 PT (Midday):** Active morning threads or errands that need unblocking.
+- **15:00 PT (Afternoon):** Same-day pickups or time-sensitive afternoon items.
+- **19:30 PT (Evening):** Confirmed prep needed tonight for tomorrow.
+- **23:00 PT (Night):** Only something that truly has to happen tonight or first thing tomorrow.
 `
 
 func ensureHeartbeatMarkdown(path string) error {
@@ -88,12 +79,12 @@ Current time: %s
 %s
 </heartbeat>
 
-Review <persona>, <memory>, the recent conversation, and the heartbeat checklist above as Chief of Staff:
-1. Think deeply (3–10 steps ahead) across today, the next 7 days, and upcoming 2–8 week deadlines to check whether a real dependency, collision, or booking/shipping lead-time window actually requires attention right now.
-2. One well-timed heads-up per topic: check recent messages first. If you already surfaced an item and nobody replied, ownership is with them—do not repeat, reframe, or re-escalate it in a later heartbeat unless genuinely new facts changed the situation.
+Review <persona>, <memory>, the recent conversation, and the slot focus above as Chief of Staff:
+1. Think deeply (3–10 steps ahead) strictly from confirmed, user-stated facts in <memory>. Check whether a real dependency, collision, or lead-time window on an actual upcoming milestone requires attention right now. Never invent hypothetical trips or treat unmentioned holidays as pending decisions.
+2. One heads-up per topic: check recent messages first. If you already raised an item and nobody replied, drop it—do not repeat, reframe, or re-escalate it in a later heartbeat even as a date gets closer, unless the user replied or brought up new facts.
 3. Respect the open world: assume unconfirmed past items were handled offline unless the user says otherwise. Never ping just to ask for a status update on something they didn't report back on, and never use a heartbeat for small talk or standalone vocabulary words.
 4. Do not call edit_memory on a daytime heartbeat just to bump dates or mark "(TODAY)"—leave routine cleanup to the 2:30 AM memory pass.
-5. Silence is the default. Earn attention by speaking only when a message genuinely prevents a surprise or unlocks a real decision; otherwise reply strictly with [[no response]].`, timeStr, heartbeat)
+5. Silence is the strong default. Earn attention by speaking only when a message genuinely prevents a surprise on a real commitment; otherwise reply strictly with [[no response]].`, timeStr, heartbeat)
 }
 
 func buildHeartbeatTranscriptMarker(now time.Time) string {
@@ -102,14 +93,14 @@ func buildHeartbeatTranscriptMarker(now time.Time) string {
 
 func buildNightlyTidyPrompt(now time.Time) string {
 	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
-	return fmt.Sprintf(`[Nightly memory consolidation & lookahead]
+	return fmt.Sprintf(`[Nightly memory maintenance]
 Current time: %s
 
-This is your silent 2:30 AM pass to keep MEMORY.md clean, accurate, and useful. Recent human conversations from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
-1. Reconcile ground truth: check recent human messages against <memory> and update anything completed, decided, or changed everywhere it appears.
-2. Prune passed dates and dead weight: drop past calendar entries, finished errands, and old research. If a past date or to-do went unreported, assume it was handled offline and drop it instead of tracking an "unreported" post-mortem.
-3. Keep only grounded forward context: where upcoming confirmed milestones (trips, appointments, expirations, closures) have real unaddressed prerequisites or cross-domain connections grounded in what the users said, record concise factual bullets and action windows.
-4. Keep MEMORY.md strictly a state board—never a scratchpad or behavioral audit. Never write heartbeat scripts (e.g. "Ask order for 7:30"), response-rate analyses, missed-day counts, or theories about why the users were quiet.
+This is your silent 2:30 AM pass to keep MEMORY.md strictly accurate, sourced, and lean. Recent human conversations from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
+1. Reconcile sourced facts: check recent human messages against <memory>. Update anything completed, decided, or changed everywhere it appears, and tag new facts, dates, or tasks with who said them and when (e.g. [Preetam, Dec 9]).
+2. Prune passed dates and dead weight: drop past calendar entries, finished errands, and old research. If a past date or to-do went unreported, assume it was handled offline and drop it instead of keeping an "unreported" post-mortem.
+3. Audit for provenance and remove self-authored noise: delete any unsourced speculation, hypothetical plans nobody asked for (such as unmentioned holiday trips), synthetic "action windows" or derived countdown deadlines, heartbeat scripts, response-rate analyses, missed-day counts, or theories about silence.
+4. Never invent or persist new calendar entries, hypothetical plans, or derived deadlines during this pass—forward lookahead reasoning stays ephemeral at turn or heartbeat time, not written back into MEMORY.md.
 5. Use edit_memory only if MEMORY.md actually needs updates, then reply strictly with [[no response]].`, timeStr)
 }
 

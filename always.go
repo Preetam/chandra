@@ -19,14 +19,14 @@ const (
 
 const defaultPersonaMarkdown = `# Persona
 
-Standing identity, tone, and communication rules. Loaded on every turn.
+Household tone, formatting, language preferences, and people context. Loaded on every turn.
 Change a passage with edit_persona only when the user updates a standing preference or rule.
 `
 
 const defaultMemoryMarkdown = `# Memory
 
-Active calendar, open tasks, lists, and working context. Loaded on every turn.
-Keep entries concise and current. Update with edit_memory.
+Sourced household facts, confirmed dates, lists, and user-stated tasks. Loaded on every turn.
+Every entry must come from what a user stated or a requested tool result, with source and date (e.g. [Preetam, Dec 9]). Never store guesses, hypothetical plans, or synthetic deadlines here. Update with edit_memory.
 `
 
 // MarkdownFile coordinates reading and editing a standing markdown file safely across concurrent chats.
@@ -192,7 +192,7 @@ func registerMemoryTools(r *Registry, personaPath, memoryPath string) error {
 
 	if err := r.Register(Tool{
 		Name: "edit_memory",
-		Description: "Change MEMORY.md. Copy old_text verbatim from the <memory> block immediately before the message being answered—never guess from memory. " +
+		Description: "Change MEMORY.md. Only record facts, confirmed dates, or tasks a user actually stated or a requested tool returned—include source and date (e.g. [Preetam, Dec 9]). Never write hypothetical plans, inferred deadlines, or heartbeat scripts. Copy old_text verbatim from the <memory> block immediately before the message being answered—never guess from memory. " +
 			"old_text must appear once unless times is set. " +
 			"times is how many matches to replace from the start. -1 replaces every match. " +
 			"An empty new_text removes the passage. An empty old_text appends new_text, including on an empty file. " +

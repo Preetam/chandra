@@ -5,9 +5,9 @@ Personal Telegram assistant in a single Go binary. It keeps a conversation per c
 ## What it does
 
 - Chats with you on Telegram, with recent conversation saved in `state.json`. Each user message is sent to the model as `<message>` with `sender`, `sender_id`, `time`, and `weekday`. A caption is `<caption>`, a file is `<attachment path="inbox/..." name="..." mime="..." size="...">`, and a Telegram reply is a `<reply_to>` quote of the earlier message. Chandra's answer quotes the message it is answering. Addressing someone as `[[Name|sender_id]]` pings them.
-- Separates standing identity from working state:
-  - `PERSONA.md` (`<persona>`) holds standing identity, voice, communication preferences, and people context. `read_persona` and `edit_persona` read and update it when you change a standing rule.
-  - `MEMORY.md` (`<memory>`) holds active calendar entries, open tasks, lists, and working notes. `read_memory` and `edit_memory` read and update it.
+- Separates household preferences from sourced working state:
+  - `PERSONA.md` (`<persona>`) holds household tone, formatting, language preferences, and people context (operational and heartbeat rules live in code). `read_persona` and `edit_persona` read and update it when you change a standing preference.
+  - `MEMORY.md` (`<memory>`) holds strictly sourced household facts, confirmed dates, lists, and user-stated tasks—not model-invented plans or lookahead notes. `read_memory` and `edit_memory` read and update it.
 - Keeps the chat transcript token-efficient: internal `edit_memory` / `edit_persona` tool rounds are not persisted in `state.json` after the turn finishes, because the updated files are loaded fresh on the next turn.
 - Accepts a photo, a file, or a voice note. A voice note is transcribed with `openai/whisper-large-v3-turbo` and the words are sent to the chat model as `<voice>`. A photo or file is saved under `inbox/`. A recent JPEG, PNG, or GIF is shown to the model; after a few more messages only the saved path remains.
 - Answers only the user IDs in `TELEGRAM_USER_ID`. Each of them has a private chat. If `TELEGRAM_GROUP_ID` is set, those users share that one group conversation.

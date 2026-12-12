@@ -6,3 +6,4 @@ memory/
 .env
 .deploy-key
 .deploy-key.pub
+.cursor/

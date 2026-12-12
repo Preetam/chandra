@@ -192,7 +192,7 @@ func userMsgUpdate(id, user, chat int64, chatType, text string) telegram.Update 
 			Text:      text,
 			Date:      time.Now().Unix(),
 			Chat:      telegram.Chat{ID: chat, Type: chatType},
-			From:      &telegram.User{ID: user, Username: "preetam"},
+			From:      &telegram.User{ID: user, Username: "sam"},
 		},
 	}
 }
@@ -230,7 +230,7 @@ func TestVoiceNoteTranscribedIntoTurn(t *testing.T) {
 			MessageID: 1,
 			Date:      time.Now().Unix(),
 			Chat:      telegram.Chat{ID: 7, Type: "private"},
-			From:      &telegram.User{ID: 7, Username: "preetam"},
+			From:      &telegram.User{ID: 7, Username: "sam"},
 			Voice:     &telegram.Voice{FileID: "v1", FileSize: 4},
 		},
 	}

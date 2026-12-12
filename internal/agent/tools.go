@@ -88,13 +88,14 @@ func (r *Registry) Call(ctx context.Context, name, rawArgs string) (ToolResult, 
 }
 
 // RegisterBuiltinTools adds list_files, read_file, write_file, edit_file,
-// send_file, and eval backed by ws.
+// delete_file, send_file, and eval backed by ws.
 func RegisterBuiltinTools(r *Registry, ws workspace.Store) error {
 	builtins := []Tool{
 		listFilesTool(ws),
 		readFileTool(ws),
 		writeFileTool(ws),
 		editFileTool(ws),
+		deleteFileTool(ws),
 		sendFileTool(ws),
 		evalTool(),
 	}
@@ -173,6 +174,21 @@ func editFileTool(ws workspace.Store) Tool {
 				return ToolResult{}, err
 			}
 			out, err := ws.Edit(StringArg(args, "path"), StringArg(args, "old_text"), StringArg(args, "new_text"))
+			return ToolResult{Text: out}, err
+		},
+	}
+}
+
+func deleteFileTool(ws workspace.Store) Tool {
+	return Tool{
+		Name:        ToolDeleteFile,
+		Description: "Remove an obsolete note file under notes/ (archived to backups/deleted/). Cannot delete MEMORY.md, PERSONA.md, or inbox files.",
+		Parameters:  RequiredProps(Prop("path", "string", "Relative path under notes/, e.g. notes/trip-dec.md")),
+		Handler: func(ctx context.Context, args map[string]any) (ToolResult, error) {
+			if err := ctx.Err(); err != nil {
+				return ToolResult{}, err
+			}
+			out, err := ws.Delete(StringArg(args, "path"))
 			return ToolResult{Text: out}, err
 		},
 	}
@@ -263,7 +279,7 @@ func IsStrippedWorkspaceTool(name string) bool {
 
 // IsWorkspaceWriteTool reports tools disallowed during read-only heartbeats.
 func IsWorkspaceWriteTool(name string) bool {
-	return name == ToolWriteFile || name == ToolEditFile
+	return name == ToolWriteFile || name == ToolEditFile || name == ToolDeleteFile
 }
 
 // StringArg extracts a string property from a decoded tool argument map.

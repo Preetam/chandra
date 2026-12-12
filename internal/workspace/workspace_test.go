@@ -197,3 +197,26 @@ func TestInboundNameAndJSONRoundTrip(t *testing.T) {
 	require.True(t, found)
 	require.Equal(t, int64(42), got.Offset)
 }
+
+func TestDeleteArchivesNoteAndProtectsStandingFiles(t *testing.T) {
+	layout := workspace.NewLayout(t.TempDir())
+	require.NoError(t, layout.EnsureDirs())
+	ws := workspace.New(layout)
+
+	_, err := ws.Write("notes/trip.md", "flight info")
+	require.NoError(t, err)
+	_, err = ws.Delete("MEMORY.md")
+	require.Error(t, err)
+
+	msg, err := ws.Delete("notes/trip.md")
+	require.NoError(t, err)
+	require.Equal(t, "Deleted notes/trip.md.", msg)
+	require.Empty(t, ws.Notes())
+
+	archived, err := os.ReadDir(layout.DeletedBackups)
+	require.NoError(t, err)
+	require.Len(t, archived, 1)
+	b, err := os.ReadFile(filepath.Join(layout.DeletedBackups, archived[0].Name()))
+	require.NoError(t, err)
+	require.Equal(t, "flight info", string(b))
+}

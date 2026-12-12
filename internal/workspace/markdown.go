@@ -193,6 +193,53 @@ func (f *FS) Edit(rel, oldText, newText string) (string, error) {
 	return fmt.Sprintf("Updated %s (%d bytes).", clean, len(next)), nil
 }
 
+// Delete archives a file under notes/ into backups/deleted/ (retaining the
+// newest DefaultBackupKeep snapshots) and removes it from notes/ so dead topic
+// files stop appearing in Workspace notes while remaining recoverable on disk.
+func (f *FS) Delete(rel string) (string, error) {
+	abs, clean, err := f.resolveDeletable(rel)
+	if err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("file not found")
+		}
+		return "", err
+	}
+	if fi.IsDir() {
+		return "", errors.New("path is a directory")
+	}
+	if err := f.archiveDeleted(abs, clean); err != nil {
+		return "", err
+	}
+	if err := os.Remove(abs); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Deleted %s.", clean), nil
+}
+
+func (f *FS) archiveDeleted(abs, clean string) error {
+	if f.layout.DeletedBackups == "" {
+		return nil
+	}
+	b, err := os.ReadFile(abs)
+	if err != nil {
+		return err
+	}
+	slug := strings.ReplaceAll(strings.TrimPrefix(clean, "notes/"), "/", "__")
+	name := time.Now().UTC().Format("2006-01-02T150405.000Z") + "-" + slug
+	dst := filepath.Join(f.layout.DeletedBackups, name)
+	if err := writeBackup(f.layout.DeletedBackups, dst, b); err != nil {
+		return err
+	}
+	return pruneDirByName(f.layout.DeletedBackups, DefaultBackupKeep, nil)
+}
+
 func readOptionalFile(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -300,6 +347,10 @@ func readNonEmpty(path string) ([]byte, error) {
 // lexicographically (which matches chronological order) and removing the
 // oldest files beyond keep. Non-positive keep disables pruning defensively.
 func pruneBackups(dir string, keep int) error {
+	return pruneDirByName(dir, keep, backupNameRe)
+}
+
+func pruneDirByName(dir string, keep int, pattern *regexp.Regexp) error {
 	if keep <= 0 {
 		return nil
 	}
@@ -309,7 +360,10 @@ func pruneBackups(dir string, keep int) error {
 	}
 	var names []string
 	for _, e := range entries {
-		if !e.IsDir() && backupNameRe.MatchString(e.Name()) {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if pattern == nil || pattern.MatchString(e.Name()) {
 			names = append(names, e.Name())
 		}
 	}

@@ -77,6 +77,10 @@ func (m *mockWorkspace) Edit(rel, o, n string) (string, error) {
 	a := m.Called(rel, o, n)
 	return a.String(0), a.Error(1)
 }
+func (m *mockWorkspace) Delete(rel string) (string, error) {
+	a := m.Called(rel)
+	return a.String(0), a.Error(1)
+}
 func (m *mockWorkspace) Read(rel string) (workspace.ReadResult, error) {
 	a := m.Called(rel)
 	return a.Get(0).(workspace.ReadResult), a.Error(1)

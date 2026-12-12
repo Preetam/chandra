@@ -56,12 +56,13 @@ const (
 	EffortHigh = "high"
 	EffortMax  = "max"
 
-	ToolListFiles = "list_files"
-	ToolReadFile  = "read_file"
-	ToolWriteFile = "write_file"
-	ToolEditFile  = "edit_file"
-	ToolSendFile  = "send_file"
-	ToolEval      = "eval"
+	ToolListFiles  = "list_files"
+	ToolReadFile   = "read_file"
+	ToolWriteFile  = "write_file"
+	ToolEditFile   = "edit_file"
+	ToolDeleteFile = "delete_file"
+	ToolSendFile   = "send_file"
+	ToolEval       = "eval"
 )
 
 // LoadTimezone returns the configured household location, falling back to time.Local.

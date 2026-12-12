@@ -40,6 +40,7 @@ type Store interface {
 	List(dir string) (string, error)
 	Write(rel, content string) (string, error)
 	Edit(rel, oldText, newText string) (string, error)
+	Delete(rel string) (string, error)
 	Read(rel string) (ReadResult, error)
 	ResolveRead(rel string) (string, error)
 	DataURL(rel string) (MediaURL, bool)
@@ -58,6 +59,7 @@ type Layout struct {
 	RemindersMD    string
 	PersonaBackups string
 	MemoryBackups  string
+	DeletedBackups string
 }
 
 // DefaultLayout resolves the data directory from CHANDRA_DATA_DIR (default "data").
@@ -83,6 +85,7 @@ func NewLayout(root string) Layout {
 		RemindersMD:    filepath.Join(root, "notes", "reminders.md"),
 		PersonaBackups: filepath.Join(root, "backups", "persona"),
 		MemoryBackups:  filepath.Join(root, "backups", "memory"),
+		DeletedBackups: filepath.Join(root, "backups", "deleted"),
 	}
 }
 
@@ -227,7 +230,28 @@ func isWritableWorkspacePath(clean string) bool {
 	if clean == "MEMORY.md" || clean == "PERSONA.md" {
 		return true
 	}
+	return isNotesFilePath(clean)
+}
+
+func isNotesFilePath(clean string) bool {
 	return strings.HasPrefix(clean, "notes/") && clean != "notes/"
+}
+
+// resolveDeletable restricts agent deletes strictly to files under notes/,
+// protecting PERSONA.md, MEMORY.md, HEARTBEAT.md, state.json, inbox/, and backups/.
+func (f *FS) resolveDeletable(rel string) (abs, clean string, err error) {
+	abs, err = f.jailPath(rel)
+	if err != nil {
+		return "", "", err
+	}
+	clean = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+	if !isNotesFilePath(clean) {
+		return "", "", fmt.Errorf("can only delete files under notes/ (got %q)", rel)
+	}
+	if err := f.checkNoSymlinkEscape(abs); err != nil {
+		return "", "", err
+	}
+	return abs, clean, nil
 }
 
 func (f *FS) jailPath(rel string) (string, error) {

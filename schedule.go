@@ -61,6 +61,16 @@ func (a *app) runScheduleLoop(ctx context.Context) {
 	}
 }
 
+// checkScheduleAt evaluates all background triggers on each 1-minute tick:
+//  1. 2:30 AM PT cross-chat memory tidy (runs independently of chat slots).
+//  2. Due user reminders in notes/reminders.md (takes priority over heartbeats
+//     so a timed ping is never blocked behind a scheduled check-in).
+//  3. Scheduled heartbeat check-in slots (7:30, 12:00, 15:00, 19:30, 23:00 PT).
+//
+// Attempt timestamps (lastReminderAt, lastHeartbeatAttempt, lastTidyAttempt)
+// enforce a 10-minute in-memory cooldown so an upstream outage cannot trigger
+// a retry storm every 60 seconds, while persisted timestamps (LastHeartbeatAt,
+// LastTidyAt) are written only on success so a preempted run still gets to retry.
 func (a *app) checkScheduleAt(now time.Time) {
 	if isNightlyTidySlot(now.Hour(), now.Minute()) {
 		a.checkNightlyTidyAt(now)
@@ -347,6 +357,10 @@ type systemTurn struct {
 	readOnlyTools bool
 }
 
+// runSystemTurn executes a scheduled heartbeat or due-reminder turn on top of
+// a bounded recent window of the primary chat. Silent turns ([[no response]])
+// intentionally append nothing to state.json so quiet periods never bloat the
+// transcript or feed unanswered check-ins back into future turns.
 func (a *app) runSystemTurn(ctx context.Context, st systemTurn) bool {
 	snapshot, ok := a.snapshotThread(st.chatKey, st.gen, st.now)
 	if !ok {

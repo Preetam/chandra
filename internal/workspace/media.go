@@ -192,6 +192,10 @@ func relSlash(root, abs string) string {
 	return filepath.ToSlash(rel)
 }
 
+// readTextPrefix reads up to MaxReadTextBytes+1 bytes (the extra byte detects
+// whether the file exceeds the cap without trusting stat size alone), trims
+// any multi-byte UTF-8 rune split across the cap, and rejects binary payloads
+// (NUL bytes or invalid UTF-8) so binary files never corrupt tool JSON.
 func readTextPrefix(path string, size int64) (text string, truncated, ok bool) {
 	f, err := os.Open(path)
 	if err != nil {

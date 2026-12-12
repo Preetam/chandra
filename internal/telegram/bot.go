@@ -181,19 +181,28 @@ func (b *Bot) streamFile(ctx context.Context, filePath, dest string, maxBytes in
 	})
 }
 
+// writeBoundedFile streams r into dest while enforcing maxBytes. The file is
+// closed explicitly before any error removal so the descriptor is never held
+// open across unlink, and Close errors are surfaced rather than swallowed.
 func writeBoundedFile(dest string, r io.Reader, maxBytes int64, wrapErr func(error) error) error {
 	f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
 
 	src := r
 	if maxBytes > 0 {
+		// Read one byte past maxBytes so an oversized stream is detected
+		// cleanly without buffering unbounded data into memory or disk.
 		src = io.LimitReader(r, maxBytes+1)
 	}
 	n, err := io.Copy(f, src)
 	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(dest)
+		return wrapErr(err)
+	}
+	if err := f.Close(); err != nil {
 		_ = os.Remove(dest)
 		return wrapErr(err)
 	}
@@ -217,6 +226,11 @@ func (b *Bot) sendText(chatID int64, text string, replyTo int) error {
 	return nil
 }
 
+// sendTextPart delivers one chunk with two layered fallbacks:
+//  1. If Telegram rejects HTML entity parsing, retry the same chunk as plain
+//     text with [[Name|id]] mentions stripped to display names.
+//  2. If Telegram rejects the quoted message_id (for example because the user
+//     deleted it while the model was thinking), retry without reply_parameters.
 func (b *Bot) sendTextPart(chatID int64, part string, replyTo int) error {
 	body := buildSendBody(chatID, part, replyTo)
 	err := b.postJSON("sendMessage", body)

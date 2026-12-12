@@ -39,6 +39,10 @@ type inboundInput struct {
 	File  savedFile
 }
 
+// ingestBatch downloads and normalizes every update in a coalesced burst.
+// Individual attachment errors (such as an oversized photo in a multi-photo
+// album) are reported to the user without discarding the other valid messages
+// in the same batch.
 func (a *app) ingestBatch(ctx context.Context, chatID int64, batch []telegram.Update) ([]agent.Message, bool) {
 	msgs := make([]agent.Message, 0, len(batch))
 	for _, u := range batch {

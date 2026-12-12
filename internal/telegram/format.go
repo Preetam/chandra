@@ -18,6 +18,11 @@ var (
 
 // FormatHTML renders lightweight markdown (*bold*, **bold**, _italic_, headings)
 // and [[Name|user_id]] mentions into Telegram-safe HTML.
+//
+// Mentions are extracted into NUL-delimited placeholders before escaping and
+// regex substitution so underscores or asterisks inside a display name cannot
+// corrupt the generated <a href="tg://user?id=..."> tag, and the tag's own
+// angle brackets are not escaped by html.EscapeString.
 func FormatHTML(s string) string {
 	s, mentions := holdMentions(s)
 	lines := strings.Split(s, "\n")

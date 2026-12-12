@@ -100,6 +100,12 @@ func (l Layout) EnsureDirs() error {
 }
 
 // FS is the filesystem-backed Store rooted at a Layout.
+//
+// Concurrency: mu serializes read-modify-write mutations (Write and Edit) so
+// concurrent turns cannot interleave an edit against a stale read. Pure reads
+// are lock-free because every write finishes with WriteAtomic (write temp,
+// fsync, rename), so readers observe either the complete old file or the
+// complete new file — never a torn write.
 type FS struct {
 	layout Layout
 	mu     sync.Mutex
@@ -176,23 +182,45 @@ func (f *FS) resolveWritable(rel string) (abs, clean string, err error) {
 	return abs, clean, nil
 }
 
-func (f *FS) checkNoSymlinkEscape(abs string) error {
+// resolvedRoot returns the cleaned, symlink-resolved workspace root so
+// containment checks compare canonical paths on platforms where temporary or
+// data paths sit behind symlinks (for example /var -> /private/var on macOS).
+func (f *FS) resolvedRoot() string {
 	root := filepath.Clean(f.layout.Root)
-	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
-		root = filepath.Clean(resolvedRoot)
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		return filepath.Clean(resolved)
 	}
+	return root
+}
+
+// checkNoSymlinkEscape verifies that neither abs nor its deepest existing
+// ancestor resolves outside the workspace root. Walking upward handles writes
+// to nested paths whose leaf directories do not exist yet (e.g. notes/a/b.md),
+// where calling EvalSymlinks directly on filepath.Dir(abs) would fail with
+// ENOENT and mask a symlink higher up in the path.
+func (f *FS) checkNoSymlinkEscape(abs string) error {
+	root := f.resolvedRoot()
 	if fi, err := os.Lstat(abs); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		resolved, err := filepath.EvalSymlinks(abs)
 		if err != nil || !pathWithin(root, filepath.Clean(resolved)) {
 			return errors.New("path is outside the data directory")
 		}
 	}
-	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		if !pathWithin(root, filepath.Clean(resolvedDir)) {
-			return errors.New("path is outside the data directory")
+	dir := filepath.Dir(abs)
+	for {
+		resolvedDir, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			if !pathWithin(root, filepath.Clean(resolvedDir)) {
+				return errors.New("path is outside the data directory")
+			}
+			return nil
 		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
 	}
-	return nil
 }
 
 func isWritableWorkspacePath(clean string) bool {
@@ -218,6 +246,8 @@ func (f *FS) jailPath(rel string) (string, error) {
 	return abs, nil
 }
 
+// statContained verifies that abs exists and, if it is a symlink, resolves to
+// a target inside the canonical workspace root before returning its FileInfo.
 func (f *FS) statContained(abs string) (string, os.FileInfo, error) {
 	fi, err := os.Lstat(abs)
 	if err != nil {
@@ -231,7 +261,7 @@ func (f *FS) statContained(abs string) (string, os.FileInfo, error) {
 		return "", nil, errors.New("file not found")
 	}
 	resolved = filepath.Clean(resolved)
-	if !pathWithin(filepath.Clean(f.layout.Root), resolved) {
+	if !pathWithin(f.resolvedRoot(), resolved) {
 		return "", nil, errors.New("path is outside the data directory")
 	}
 	fi, err = os.Stat(resolved)
@@ -307,8 +337,11 @@ func SaveJSON(path string, v any) error {
 	return WriteAtomic(path, data, 0o600)
 }
 
-// WriteAtomic writes data to a temporary file in the same directory and
-// renames it into place so readers never observe a partial file.
+// WriteAtomic writes data to a temporary file in the target directory, fsyncs
+// the file contents to disk, and atomically renames it over path. Placing the
+// temp file in filepath.Dir(path) guarantees both paths sit on the same
+// filesystem so rename(2) is atomic; calling Sync before Close prevents a
+// crash right after rename from leaving a zero-byte file behind.
 func WriteAtomic(path string, data []byte, perm os.FileMode) (err error) {
 	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
@@ -326,6 +359,10 @@ func WriteAtomic(path string, data []byte, perm os.FileMode) (err error) {
 		return err
 	}
 	if err = f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
 		_ = f.Close()
 		return err
 	}

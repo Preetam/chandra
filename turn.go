@@ -13,6 +13,11 @@ import (
 	"github.com/Preetam/chandra/internal/telegram"
 )
 
+// runUserBatchTurn runs a coalesced batch of inbound updates (or a single
+// queued slash command) for one chat. The user messages are persisted to
+// state.json before calling the LLM so a crash or cancellation never loses
+// what the user sent; the snapshot passed to Engine.RunTurn is cloned so the
+// engine can append turn-local messages without aliasing app.state.
 func (a *app) runUserBatchTurn(ctx context.Context, chatKey string, gen int, batch []telegram.Update) {
 	last := batch[len(batch)-1]
 	chatID := last.Message.Chat.ID

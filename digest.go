@@ -54,8 +54,10 @@ type chatDigest struct {
 }
 
 // digestThreads formats a compact cross-chat summary of the last 36 hours for
-// the 2:30 AM consolidation pass, allocating fair byte budgets per chat and
-// cutting cleanly on whole-line boundaries.
+// the 2:30 AM consolidation pass. Each chat with recent messages receives an
+// equal share of the remaining byte budget (with unused bytes rolling forward
+// to later chats) so one high-volume chat cannot starve quieter chats, and
+// every section trims strictly on whole-line boundaries.
 func digestThreads(threads map[string]agent.Thread, now time.Time) string {
 	cutoff := now.Add(-nightlyDigestMaxAge)
 	sections := collectDigestSections(threads, cutoff)

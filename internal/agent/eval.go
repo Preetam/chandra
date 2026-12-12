@@ -18,8 +18,19 @@ import (
 	"cel.dev/cel-go/ext"
 )
 
-const evalCostLimit uint64 = 100_000
+const (
+	// evalCostLimit bounds CEL runtime evaluation steps so adversarial or
+	// accidentally quadratic comprehensions fail fast instead of burning CPU.
+	evalCostLimit uint64 = 100_000
+	// maxDurationDays keeps days(n) safely within Go time.Duration's ~292-year
+	// int64 range so large arguments return a clean error instead of wrapping.
+	maxDurationDays = 100_000
+)
 
+// sharedCELEnv compiles the immutable CEL environment once per process. CEL
+// environments are safe for concurrent Program compilation, and reusing the
+// environment avoids re-registering standard and extension libraries on every
+// eval call.
 var (
 	celEnvOnce sync.Once
 	celEnv     *cel.Env
@@ -51,6 +62,9 @@ func daysFunc() cel.EnvOption {
 				if !ok {
 					return types.NewErr("days: expected int")
 				}
+				if n < -maxDurationDays || n > maxDurationDays {
+					return types.NewErr("days: value out of range")
+				}
 				return types.Duration{Duration: time.Duration(n) * 24 * time.Hour}
 			}),
 		),
@@ -59,6 +73,9 @@ func daysFunc() cel.EnvOption {
 				d, ok := v.Value().(float64)
 				if !ok || math.IsNaN(d) || math.IsInf(d, 0) {
 					return types.NewErr("days: expected finite double")
+				}
+				if d < -maxDurationDays || d > maxDurationDays {
+					return types.NewErr("days: value out of range")
 				}
 				return types.Duration{Duration: time.Duration(math.Round(d * float64(24*time.Hour)))}
 			}),

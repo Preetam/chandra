@@ -38,6 +38,15 @@ type chatRun struct {
 
 // chatSlot holds all per-chat runtime coordination state under app.mu so
 // cancellation, reset, batching, and idle consolidation cannot drift out of sync.
+//
+// Invariants (all fields accessed only while holding app.mu):
+//   - At most one goroutine (run) executes per chatKey at a time.
+//   - gen increments on /reset; every async callback and commit path compares
+//     its captured gen against slot.gen so an in-flight turn from before /reset
+//     never writes into or delivers to the cleared thread.
+//   - batchSeq increments whenever pending is cleared or re-armed; flushInboundBatch
+//     checks slot.batchSeq == seq so a timer callback that raced with a newer
+//     message or /cancel exits without touching the newer timer handle.
 type chatSlot struct {
 	gen        int
 	run        *chatRun
@@ -116,6 +125,11 @@ type appConfig struct {
 
 // app coordinates Telegram updates, per-chat serialization, inbound media
 // ingestion, and scheduled background passes.
+//
+// Locking rule: app.mu protects state, chats, tidyRunning, and the scheduler
+// cooldown timestamps. Network I/O (Telegram API, OpenRouter completions, file
+// downloads) NEVER runs while holding app.mu; turns snapshot thread data under
+// the lock, run unlocked, and re-acquire app.mu (verifying slot.gen) to commit.
 type app struct {
 	mu                   sync.Mutex
 	bot                  telegram.Messenger
@@ -277,6 +291,11 @@ func (a *app) routeUpdate(u telegram.Update) (int64, string) {
 	return a.enqueueOrLaunchLocked(chatKey, u)
 }
 
+// advanceOffsetLocked persists the Telegram update offset before launching any
+// work for updateID. Committing the offset first guarantees at-most-once
+// dispatch across process restarts (a crash mid-turn will not replay the same
+// message in a loop); if saving state.json fails, the previous offset is
+// restored and the update is skipped so Telegram can redeliver it on the next poll.
 func (a *app) advanceOffsetLocked(updateID int64) bool {
 	if updateID < a.state.Offset {
 		return false
@@ -319,6 +338,13 @@ func (a *app) cancelReplyLocked(chatKey string) string {
 	return "Nothing is running."
 }
 
+// enqueueOrLaunchLocked routes a non-immediate update through three paths:
+//  1. Chat already running: preempt if the active run is a low-priority
+//     heartbeat, then append to slot.queue (bounded by maxQueuedPerChat).
+//  2. Idle chat + ordinary message with batchDelay > 0: buffer in slot.pending
+//     so rapid-fire messages and multi-photo albums coalesce into one turn.
+//  3. Slash command (or batchDelay == 0): flush any buffered batch first (with
+//     this command queued behind it to preserve arrival order) or launch now.
 func (a *app) enqueueOrLaunchLocked(chatKey string, u telegram.Update) (int64, string) {
 	slot := a.slotLocked(chatKey)
 	slot.stopIdleTimer()

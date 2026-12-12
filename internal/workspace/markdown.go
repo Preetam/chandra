@@ -159,7 +159,9 @@ func (f *FS) Write(rel, content string) (string, error) {
 }
 
 // Edit replaces a unique substring in a writable workspace file (or appends
-// when oldText is empty).
+// when oldText is empty). Requiring exact uniqueness (count == 1) prevents
+// ambiguous edits when a phrase appears in multiple sections; the model is
+// told how many times old_text matched so it can retry with more context.
 func (f *FS) Edit(rel, oldText, newText string) (string, error) {
 	abs, clean, err := f.resolveWritable(rel)
 	if err != nil {
@@ -294,7 +296,13 @@ func readNonEmpty(path string) ([]byte, error) {
 	return b, nil
 }
 
+// pruneBackups enforces the retention window by sorting ISO-dated filenames
+// lexicographically (which matches chronological order) and removing the
+// oldest files beyond keep. Non-positive keep disables pruning defensively.
 func pruneBackups(dir string, keep int) error {
+	if keep <= 0 {
+		return nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -315,6 +323,9 @@ func pruneBackups(dir string, keep int) error {
 	return nil
 }
 
+// walkSub traverses a subdirectory under the workspace root, skipping dot-files
+// (such as WriteAtomic's .tmp-* files). filepath.WalkDir does not descend into
+// symlinked directories, which keeps listings contained within the workspace.
 func (f *FS) walkSub(sub string, visit func(rel string, d fs.DirEntry)) {
 	target := filepath.Join(f.layout.Root, filepath.FromSlash(sub))
 	if _, err := os.Stat(target); err != nil {

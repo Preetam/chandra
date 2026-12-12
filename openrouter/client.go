@@ -31,7 +31,9 @@ type Client struct {
 	// BaseURL is the API prefix without trailing slash, e.g. https://openrouter.ai/api/v1
 	BaseURL string
 
-	// HTTPClient is used for requests; http.DefaultClient if nil.
+	// HTTPClient overrides the transport used for requests; when nil, a shared
+	// client with a 3-minute timeout (defaultHTTPClient) is used so hung
+	// upstream connections never block a chat forever.
 	HTTPClient *http.Client
 
 	// AppReferer is sent as HTTP-Referer (optional; OpenRouter recommends for rankings).
@@ -132,6 +134,10 @@ func (c *Client) setHeaders(req *http.Request) {
 	}
 }
 
+// chatCompletionOnce performs one POST /chat/completions attempt and classifies
+// whether the failure is transient/retryable. OpenRouter can surface upstream
+// rate limits either as HTTP 429 or inside a JSON error body with HTTP 200, so
+// both the status code and the decoded APIError.Code are inspected.
 func (c *Client) chatCompletionOnce(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletionResponse, bool, error) {
 	status, raw, err := c.postJSON(ctx, "/chat/completions", req)
 	if err != nil {
@@ -206,6 +212,9 @@ func (c *Client) Transcribe(ctx context.Context, audio []byte, format string) (s
 	return "", lastErr
 }
 
+// transcribeOnce performs one POST /audio/transcriptions attempt. Like chat
+// completions, OpenRouter can report upstream 429 rate limits inside a JSON
+// error body even when the HTTP status is 200, so both are treated as retryable.
 func (c *Client) transcribeOnce(ctx context.Context, payload transcriptionRequest) (string, bool, error) {
 	status, raw, err := c.postJSON(ctx, "/audio/transcriptions", payload)
 	if err != nil {
@@ -214,8 +223,7 @@ func (c *Client) transcribeOnce(ctx context.Context, payload transcriptionReques
 	if isTransientHTTP(status) || status == 429 {
 		return "", true, fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
 	}
-	text, err := decodeTranscription(status, raw)
-	return text, false, err
+	return decodeTranscription(status, raw)
 }
 
 func isTransientHTTP(status int) bool {
@@ -236,22 +244,23 @@ func (c *Client) validateTranscribeReq(audio []byte, format string) (string, err
 	return format, nil
 }
 
-func decodeTranscription(status int, raw []byte) (string, error) {
+func decodeTranscription(status int, raw []byte) (string, bool, error) {
 	var out transcriptionResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", fmt.Errorf("openrouter: decode transcription: %w (body: %s)", err, truncateBody(raw))
+		return "", false, fmt.Errorf("openrouter: decode transcription: %w (body: %s)", err, truncateBody(raw))
 	}
+	retryable := isRateLimitHTTP(status, out.Error)
 	if out.Error != nil {
-		return "", fmt.Errorf("%s", formatAPIError(out.Error))
+		return "", retryable, fmt.Errorf("%s", formatAPIError(out.Error))
 	}
 	if status < 200 || status >= 300 {
-		return "", fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
+		return "", retryable, fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
 	}
 	text := strings.TrimSpace(out.Text)
 	if text == "" {
-		return "", fmt.Errorf("openrouter: empty transcription")
+		return "", false, fmt.Errorf("openrouter: empty transcription")
 	}
-	return text, nil
+	return text, false, nil
 }
 
 func isRateLimitHTTP(status int, apiErr *APIError) bool {

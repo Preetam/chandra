@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/Preetam/chandra/openrouter"
 )
 
-// EstimateTokens approximates the token count of thread for compaction checks.
+// EstimateTokens approximates the token count of thread using a conservative
+// 4-bytes-per-token heuristic. Exact tokenization varies across models and is
+// unnecessary here because compaction leaves a ~200K-token safety margin below
+// the model's 1M context window.
 func EstimateTokens(t Thread) int {
 	n := len(t.Summary)
 	for _, m := range t.Msgs {
@@ -20,8 +24,10 @@ func EstimateTokens(t Thread) int {
 }
 
 // TrimToTokenLimit drops the oldest messages until msgs fits within maxTokens
-// (estimated at 4 bytes/token), advancing to a user message boundary so tool
-// calls are never orphaned.
+// (estimated at 4 bytes/token), advancing the cut to a RoleUser boundary so an
+// assistant tool-call message is never separated from its tool-result messages.
+// The retained suffix is cloned so dropped messages are freed for GC instead of
+// staying pinned in the original backing array.
 func TrimToTokenLimit(msgs []Message, maxTokens int) []Message {
 	if maxTokens <= 0 || len(msgs) <= 1 {
 		return msgs
@@ -38,7 +44,7 @@ func TrimToTokenLimit(msgs []Message, maxTokens int) []Message {
 	if cut <= 0 || cut >= len(msgs) {
 		return msgs
 	}
-	return msgs[cut:]
+	return slices.Clone(msgs[cut:])
 }
 
 func findTokenTrimIndex(msgs []Message, needDrop int) int {
@@ -161,7 +167,9 @@ func replaceToolBlock(thread *Thread, start, finalIdx int, summary string) {
 }
 
 // SummarizeThread folds the older half of thread.Msgs into thread.Summary when
-// EstimateTokens exceeds TokenThreshold.
+// EstimateTokens exceeds TokenThreshold. Splitting on a RoleUser boundary
+// guarantees no tool-call sequence is split across the summary boundary, and
+// cloning the retained suffix releases the summarized prefix for GC.
 func SummarizeThread(ctx context.Context, client Completer, model string, thread *Thread) error {
 	splitIdx := findSummarySplit(thread.Msgs, TokenThreshold/2)
 	if splitIdx < 3 {
@@ -177,17 +185,18 @@ func SummarizeThread(ctx context.Context, client Completer, model string, thread
 		thread.Summary += "\n\n"
 	}
 	thread.Summary += "Earlier conversation summary: " + summary
-	thread.Msgs = thread.Msgs[splitIdx:]
+	thread.Msgs = slices.Clone(thread.Msgs[splitIdx:])
 	return nil
 }
 
 func findSummarySplit(msgs []Message, targetTokens int) int {
-	running := 0
+	targetBytes := targetTokens * bytesPerToken
+	runningBytes := 0
 	for i, m := range msgs {
-		if m.Role == RoleUser && running > targetTokens {
+		if m.Role == RoleUser && runningBytes > targetBytes {
 			return i
 		}
-		running += estimateMsgBytes(m) / bytesPerToken
+		runningBytes += estimateMsgBytes(m)
 	}
 	return -1
 }

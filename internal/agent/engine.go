@@ -11,6 +11,13 @@ import (
 )
 
 // Engine runs the multi-round completion and tool-execution loop for one turn.
+//
+// Prompt prefix caching invariant: every request built by Engine keeps the
+// leading tokens (tool definitions + system prompt + prior transcript) byte-
+// identical across turns. Neither the wall clock nor MEMORY.md appears in the
+// system prompt; MEMORY.md is spliced immediately before the last user message,
+// photos attach only for the arriving batch (BatchSize), and ReadOnlyTools
+// rejects writes at execution time instead of altering the tool schema array.
 type Engine struct {
 	Client    Completer
 	Model     string
@@ -248,8 +255,17 @@ func ClipToolErr(err error) string {
 }
 
 // AssembleTurnMessages builds the OpenRouter message list for one completion:
-// system prefix, prior transcript, working memory block immediately before the
-// latest user message, and any tool rounds appended after it.
+//
+//	[system prompt (static + PERSONA.md)]
+//	[prior transcript up to the last user message]
+//	[working memory (raw MEMORY.md + Workspace notes list)]
+//	[last user message + any tool rounds appended in this turn]
+//
+// Placing MEMORY.md right before the last user message keeps the entire prior
+// prefix cacheable even after MEMORY.md is edited. keepFrom limits base64
+// image attachment to the arriving turn (so older user messages never mutate
+// in the cached prefix), while pdfFrom limits PDF attachment to tool results
+// generated during the current turn.
 func AssembleTurnMessages(sysContent, memory string, notes []string, history []Message, ws workspace.Store, keepFrom, pdfFrom int) []openrouter.Message {
 	converted := msgsToOpenRouter(history, ws, keepFrom, pdfFrom)
 	mem := openrouter.Message{Role: RoleUser, Content: BuildMemoryBlock(memory, notes)}

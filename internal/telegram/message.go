@@ -149,8 +149,11 @@ func classifyPhoto(sizes []PhotoSize, maxImageBytes int64) InboundAttachment {
 	return InboundAttachment{}
 }
 
-// PickPhoto chooses the largest photo variant within maxBytes (falling back to
-// a variant with unknown size if no sized variant fits).
+// PickPhoto chooses the largest Telegram photo variant within maxBytes.
+// Telegram returns an ascending array of thumbnails for each uploaded photo;
+// some variants omit FileSize (0), so we prefer the largest explicitly sized
+// variant that fits and fall back to an unsized variant (which DownloadFile
+// still bounds during streaming) only when no sized variant fits.
 func PickPhoto(sizes []PhotoSize, maxBytes int64) (PhotoSize, bool) {
 	var best, unknown PhotoSize
 	foundBest, foundUnknown := false, false

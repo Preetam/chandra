@@ -111,6 +111,11 @@ func parseGroupID(s string) (int64, error) {
 	return id, nil
 }
 
+// parseProviderConfig parses OPENROUTER_PROVIDER_ORDER. An empty value selects
+// defaultProviderOrder with fallbacks enabled so consecutive turns stay sticky
+// to one upstream provider (preserving prefix cache hits) while automatically
+// failing over during provider outages. "auto" or "none" delegates routing
+// completely to OpenRouter.
 func parseProviderConfig(raw string) *openrouter.ProviderConfig {
 	raw = strings.TrimSpace(raw)
 	if strings.EqualFold(raw, "auto") || strings.EqualFold(raw, "none") {

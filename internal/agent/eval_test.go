@@ -37,6 +37,11 @@ func TestEvalCELMathDurationsAndDates(t *testing.T) {
 			want: `{"finish":"2026-12-30T00:00:00-08:00","until_fsa":20}`,
 		},
 		{
+			name: "days accepts double from math.ceil",
+			expr: `timestamp("2026-12-13T00:00:00-08:00") + days(math.ceil(double(170 - 41) / 7.0) - 1.0)`,
+			want: "2026-12-31T00:00:00-08:00",
+		},
+		{
 			name: "nested list formats durations cleanly",
 			expr: `[duration("11m16s") - duration("9m31s"), avg([10, 20, 30])]`,
 			want: `["1m45s",20]`,

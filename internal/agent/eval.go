@@ -54,6 +54,15 @@ func daysFunc() cel.EnvOption {
 				return types.Duration{Duration: time.Duration(n) * 24 * time.Hour}
 			}),
 		),
+		cel.Overload("days_double", []*cel.Type{cel.DoubleType}, cel.DurationType,
+			cel.UnaryBinding(func(v ref.Val) ref.Val {
+				d, ok := v.Value().(float64)
+				if !ok || math.IsNaN(d) || math.IsInf(d, 0) {
+					return types.NewErr("days: expected finite double")
+				}
+				return types.Duration{Duration: time.Duration(math.Round(d * float64(24*time.Hour)))}
+			}),
+		),
 	)
 }
 
@@ -260,8 +269,8 @@ func evalTool() Tool {
 	return Tool{
 		Name: ToolEval,
 		Description: "Evaluate a CEL expression for exact math, budgets, pace/durations, or date math. " +
-			"Use consistent numeric types (e.g. 12684.15 - 4150.0, double(x) / 7.0). " +
-			"Helpers: days(n) for day durations (timestamp(...) + days(18)), days_between(startTs, endTs), " +
+			"Use consistent numeric types (e.g. 12684.15 - 4150.0, double(x) / 7.0) and CEL comprehension syntax list.map(x, expr) (not JS =>). " +
+			"Helpers: days(n) (int or double) for day durations (timestamp(...) + days(18)), days_between(startTs, endTs), " +
 			"avg([duration(\"11m16s\"), duration(\"9m31s\")]) or avg([1.0, 2.0]), duration(\"11m16s\") - duration(\"10m51s\"), " +
 			"now (current PT timestamp), math.round/floor/ceil/abs/sqrt/greatest/least, and cel.bind.",
 		Parameters: RequiredProps(

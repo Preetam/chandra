@@ -43,10 +43,10 @@ func loadEnvConfig() (envConfig, error) {
 	if cfg.Model == "" {
 		cfg.Model = agent.DefaultModel
 	}
-	allowedRaw := os.Getenv("TELEGRAM_USER_ID")
+	allowedRaw := os.Getenv("TELEGRAM_USER_IDS")
 	var err error
 	if cfg.Allowed, err = parseUserIDs(allowedRaw); err != nil {
-		return envConfig{}, fmt.Errorf("TELEGRAM_USER_ID: %w", err)
+		return envConfig{}, fmt.Errorf("TELEGRAM_USER_IDS: %w", err)
 	}
 	cfg.PrimaryUser = firstUserID(allowedRaw)
 	if cfg.GroupID, err = parseGroupID(os.Getenv("TELEGRAM_GROUP_ID")); err != nil {

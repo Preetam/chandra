@@ -8,7 +8,7 @@ Most chat bots are stateless or bury memory inside a vector database you cannot 
 
 ### Conversations and media
 
-You talk to Chandra in a private Telegram chat or a shared group. Only Telegram user IDs listed in `TELEGRAM_USER_ID` can talk to it; if `TELEGRAM_GROUP_ID` is set, those same users share one group thread alongside their private chats.
+You talk to Chandra in a private Telegram chat or a shared group. Only Telegram user IDs listed in `TELEGRAM_USER_IDS` can talk to it; if `TELEGRAM_GROUP_ID` is set, those same users share one group thread alongside their private chats.
 
 Each chat keeps its own transcript in `state.json`. When someone sends several messages or a multi-photo album in quick succession, Chandra waits 1.5 seconds and coalesces them into a single turn so it responds once with the full context.
 
@@ -82,7 +82,7 @@ Requires Go 1.24+ and an [OpenRouter](https://openrouter.ai) API key.
 ```bash
 export TELEGRAM_BOT_TOKEN="123456:ABC..."
 export OPENROUTER_API_KEY="sk-or-v1-..."
-export TELEGRAM_USER_ID="123456789"          # comma-separated for multiple users
+export TELEGRAM_USER_IDS="123456789"         # comma-separated for multiple users
 
 # Optional
 export TELEGRAM_GROUP_ID="-1001234567890"  # shared group for the users above

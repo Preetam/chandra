@@ -317,28 +317,50 @@ func TestNightlyTidyAndMemoryCommand(t *testing.T) {
 	require.Equal(t, "Open: menu\n", string(bak))
 }
 
-func TestDigestThreadsExcludesUnansweredHeartbeats(t *testing.T) {
+func TestDigestThreadsExcludesUnansweredHeartbeatsAndStaleMessages(t *testing.T) {
 	loc := agent.LoadTimezone()
-	hb1 := agent.HeartbeatMarker(time.Date(2026, time.December, 1, 7, 30, 0, 0, loc))
-	hb2 := agent.HeartbeatMarker(time.Date(2026, time.December, 3, 7, 30, 0, 0, loc))
+	now := time.Date(2026, time.December, 12, 2, 30, 0, 0, loc)
+	staleTime := time.Date(2026, time.November, 15, 20, 0, 0, 0, loc).Format(time.RFC3339)
+	recentTime := time.Date(2026, time.December, 11, 21, 0, 0, 0, loc).Format(time.RFC3339)
+	hb1 := agent.HeartbeatMarker(time.Date(2026, time.December, 11, 19, 30, 0, 0, loc))
+	hb2 := agent.HeartbeatMarker(time.Date(2026, time.December, 11, 23, 0, 0, 0, loc))
 
 	got := digestThreads(map[string]agent.Thread{
 		"-100": {Msgs: []agent.Message{
-			{Role: "user", Sender: "system", Content: hb1},
-			{Role: "assistant", Content: "Call Omni"},
-			{Role: "user", Sender: "Preetam", SenderID: 1, Content: "skipped"},
-			{Role: "user", Sender: "system", Content: hb2},
-			{Role: "assistant", Content: "Unanswered nag"},
+			{Role: agent.RoleUser, Sender: "Preetam", SenderID: 1, Time: staleTime, Content: "month old msg"},
+			{Role: agent.RoleAssistant, Content: "month old reply"},
+			{Role: agent.RoleUser, Sender: agent.SenderSystem, Time: recentTime, Content: hb1},
+			{Role: agent.RoleAssistant, Content: "Call Omni"},
+			{Role: agent.RoleUser, Sender: "Preetam", SenderID: 1, Time: recentTime, Content: "skipped"},
+			{Role: agent.RoleUser, Sender: agent.SenderSystem, Time: recentTime, Content: hb2},
+			{Role: agent.RoleAssistant, Content: "Unanswered nag"},
 		}},
 		"-200": {Msgs: []agent.Message{
-			{Role: "user", Sender: "system", Content: hb2},
-			{Role: "assistant", Content: "Monologue"},
+			{Role: agent.RoleUser, Sender: agent.SenderSystem, Time: recentTime, Content: hb2},
+			{Role: agent.RoleAssistant, Content: "Monologue"},
 		}},
-	})
+	}, now)
+	require.True(t, strings.HasPrefix(got, "\n\nRecent messages from every chat:\n\nChat -100\n"))
 	require.Contains(t, got, "Call Omni")
 	require.Contains(t, got, "skipped")
+	require.NotContains(t, got, "month old msg")
+	require.NotContains(t, got, "month old reply")
 	require.NotContains(t, got, "Unanswered nag")
 	require.NotContains(t, got, "Chat -200")
+
+	// Oversized digests must keep headers intact and trim on whole-line boundaries.
+	bigLine := strings.Repeat("word ", 400) // ~2KB per line
+	bigMsgs := make([]agent.Message, 0, 10)
+	for i := range 10 {
+		bigMsgs = append(bigMsgs, agent.Message{
+			Role: agent.RoleUser, Sender: "Preetam", SenderID: 1, Time: recentTime,
+			Content: "TURN-" + string(rune('0'+i)) + " " + bigLine,
+		})
+	}
+	capped := digestThreads(map[string]agent.Thread{"-100": {Msgs: bigMsgs}}, now)
+	require.LessOrEqual(t, len(capped), maxDigestBytes)
+	require.True(t, strings.HasPrefix(capped, "\n\nRecent messages from every chat:\n\nChat -100\nPreetam: TURN-"))
+	require.Contains(t, capped, "TURN-9")
 }
 
 func TestHeartbeatSendsOnlyRecentTailNotFullHistory(t *testing.T) {

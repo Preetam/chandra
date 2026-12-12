@@ -24,6 +24,7 @@ const (
 	heartbeatMinGap      = 150 * time.Minute
 	maxDigestBytes       = 12_000
 	maxDigestLinesPerLog = 20
+	nightlyDigestMaxAge  = 36 * time.Hour
 	systemTurnHistoryMax = 24
 	systemTurnHistoryAge = 7 * 24 * time.Hour
 	systemTurnMaxTokens  = 20_000
@@ -193,7 +194,7 @@ func (a *app) startMemoryPassLocked(chatID int64, now time.Time) bool {
 	if err := a.saveStateLocked(); err != nil {
 		slog.Error("save nightly tidy state", "err", err.Error())
 	}
-	digest := digestThreads(a.state.Threads)
+	digest := digestThreads(a.state.Threads, now)
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -482,32 +483,60 @@ func (a *app) commitSystemTurn(chatKey string, gen int, marker agent.Message, ou
 
 // --- Nightly digest & daily backups ---
 
-func digestThreads(threads map[string]agent.Thread) string {
+func digestThreads(threads map[string]agent.Thread, now time.Time) string {
 	keys := sortedThreadKeys(threads)
 	if len(keys) == 0 {
 		return ""
 	}
+	cutoff := now.Add(-nightlyDigestMaxAge)
+	const header = "\n\nRecent messages from every chat:"
 	var b strings.Builder
 	wrote := false
+	remaining := maxDigestBytes - len(header)
 	for _, key := range keys {
-		lines := threadDigestLines(threads[key].Msgs)
+		lines := threadDigestLines(threads[key].Msgs, cutoff)
 		if len(lines) == 0 {
 			continue
 		}
+		secHeader := "\n\nChat " + key + "\n"
+		body := joinNewestLines(lines, remaining-len(secHeader))
+		if body == "" {
+			continue
+		}
 		if !wrote {
-			b.WriteString("\n\nRecent messages from every chat:")
+			b.WriteString(header)
 			wrote = true
 		}
-		writeDigestSection(&b, key, lines)
+		b.WriteString(secHeader)
+		b.WriteString(body)
+		remaining -= len(secHeader) + len(body)
 	}
-	if !wrote {
+	return b.String()
+}
+
+func joinNewestLines(lines []string, budget int) string {
+	if budget <= 0 || len(lines) == 0 {
 		return ""
 	}
-	out := b.String()
-	if len(out) > maxDigestBytes {
-		return out[len(out)-maxDigestBytes:]
+	start := len(lines)
+	used := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		need := len(lines[i]) + 1
+		if used+need > budget {
+			break
+		}
+		used += need
+		start = i
 	}
-	return out
+	if start == len(lines) {
+		return ""
+	}
+	var b strings.Builder
+	for _, line := range lines[start:] {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func sortedThreadKeys(threads map[string]agent.Thread) []string {
@@ -519,9 +548,9 @@ func sortedThreadKeys(threads map[string]agent.Thread) []string {
 	return keys
 }
 
-func threadDigestLines(msgs []agent.Message) []string {
+func threadDigestLines(msgs []agent.Message, cutoff time.Time) []string {
 	var lines []string
-	for _, m := range filterUnansweredHeartbeats(msgs) {
+	for _, m := range recentDigestMsgs(filterUnansweredHeartbeats(msgs), cutoff) {
 		if line, ok := digestLine(m); ok {
 			lines = append(lines, line)
 		}
@@ -530,6 +559,31 @@ func threadDigestLines(msgs []agent.Message) []string {
 		return lines[len(lines)-maxDigestLinesPerLog:]
 	}
 	return lines
+}
+
+// recentDigestMsgs keeps only turns whose user message is within cutoff (or
+// has no timestamp), so assistant replies inherit their user turn's age and
+// month-old messages are never re-ingested into the nightly pass.
+func recentDigestMsgs(msgs []agent.Message, cutoff time.Time) []agent.Message {
+	out := make([]agent.Message, 0, len(msgs))
+	inWindow := false
+	for _, m := range msgs {
+		if m.Role == agent.RoleUser {
+			inWindow = userMsgWithinCutoff(m, cutoff)
+		}
+		if inWindow {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func userMsgWithinCutoff(m agent.Message, cutoff time.Time) bool {
+	if m.Time == "" {
+		return true
+	}
+	t, err := time.Parse(time.RFC3339, m.Time)
+	return err == nil && !t.Before(cutoff)
 }
 
 func digestLine(m agent.Message) (string, bool) {
@@ -541,16 +595,6 @@ func digestLine(m agent.Message) (string, bool) {
 	}
 	line := strings.TrimSpace(agent.MsgToTranscriptLine(m))
 	return line, line != ""
-}
-
-func writeDigestSection(b *strings.Builder, key string, lines []string) {
-	b.WriteString("\n\nChat ")
-	b.WriteString(key)
-	b.WriteByte('\n')
-	for _, line := range lines {
-		b.WriteString(line)
-		b.WriteByte('\n')
-	}
 }
 
 func isHeartbeatMarker(m agent.Message) bool {

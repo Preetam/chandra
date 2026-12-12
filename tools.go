@@ -127,9 +127,10 @@ func (r *Registry) Call(ctx context.Context, name, rawArgs string) (string, erro
 	return t.Handler(ctx, args)
 }
 
-// registerBuiltinTools adds the tools that ship with the bot.
-func registerBuiltinTools(r *Registry, layout DataLayout) error {
-	if err := registerWorkspaceTools(r, layout.Root); err != nil {
+// registerBuiltinTools registers the workspace, file-reading, and file-sending
+// tools that ship with the bot.
+func registerBuiltinTools(r *Registry, layout DataLayout, ws WorkspaceStore) error {
+	if err := ws.RegisterTools(r); err != nil {
 		return err
 	}
 	if err := registerReadFile(r, layout.Root); err != nil {

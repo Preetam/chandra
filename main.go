@@ -1,3 +1,5 @@
+// Command chandra runs a personal Telegram assistant backed by OpenRouter and
+// an unstructured, agent-maintained markdown workspace on disk.
 package main
 
 import (
@@ -52,8 +54,9 @@ func main() {
 	}
 
 	layout := DefaultDataLayout()
+	workspace := NewWorkspace(layout.Root)
 	registry := &Registry{}
-	if err := registerBuiltinTools(registry, layout); err != nil {
+	if err := registerBuiltinTools(registry, layout, workspace); err != nil {
 		fmt.Fprintf(os.Stderr, "register tools: %v\n", err)
 		os.Exit(1)
 	}
@@ -61,12 +64,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "create data dirs: %v\n", err)
 		os.Exit(1)
 	}
-	if err := ensurePersonaMarkdown(layout.PersonaMD); err != nil {
-		fmt.Fprintf(os.Stderr, "ensure PERSONA.md: %v\n", err)
-		os.Exit(1)
-	}
-	if err := ensureMemoryMarkdown(layout.MemoryMD); err != nil {
-		fmt.Fprintf(os.Stderr, "ensure MEMORY.md: %v\n", err)
+	if err := workspace.EnsureDefaults(); err != nil {
+		fmt.Fprintf(os.Stderr, "ensure workspace defaults: %v\n", err)
 		os.Exit(1)
 	}
 	if err := ensureHeartbeatMarkdown(layout.HeartbeatMD); err != nil {
@@ -84,7 +83,19 @@ func main() {
 	defer cancel()
 
 	primaryUser := firstUserID(allowedRaw)
-	a := newApp(bot, llm, model, layout, registry, allowed, groupID, primaryUser, state, ctx)
+	a := newApp(appConfig{
+		Bot:         bot,
+		LLM:         llm,
+		Model:       model,
+		Layout:      layout,
+		Workspace:   workspace,
+		Registry:    registry,
+		Allowed:     allowed,
+		GroupID:     groupID,
+		PrimaryUser: primaryUser,
+		State:       state,
+		Root:        ctx,
+	})
 	go a.runHeartbeatLoop(ctx)
 	go a.runBackupLoop(ctx)
 

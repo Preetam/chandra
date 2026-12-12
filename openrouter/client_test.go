@@ -149,7 +149,7 @@ func TestTranscribePostsOggToWhisperTurbo(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
 			t.Error(err)
 		}
-		fmt.Fprint(w, `{"text":" pick up coffee beans "}`)
+		_, _ = fmt.Fprint(w, `{"text":" pick up coffee beans "}`)
 	}))
 	t.Cleanup(srv.Close)
 

@@ -2,18 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
-	"unicode/utf8"
 )
 
 const (
-	standingContextMaxBytes = 64000
-	workspaceWriteMaxBytes  = 128000
+	standingContextMaxBytes = 64_000
+	workspaceWriteMaxBytes  = 128_000
 )
 
 const defaultPersonaMarkdown = `# Persona
@@ -28,198 +29,121 @@ Compact active board of confirmed household facts, upcoming dates, open items, a
 Every date, trip, or task must come from what a user stated or a requested tool returned, tagged with [who, date]. Never store hypothetical plans or synthetic deadlines.
 `
 
-// workspaceMu serializes writes/edits to workspace markdown files across
-// concurrent live turns and the detached 2:30 AM maintenance pass.
-var workspaceMu sync.Mutex
-
-func ensurePersonaMarkdown(path string) error {
-	return ensureMarkdownFile(path, defaultPersonaMarkdown)
+// WorkspaceStore provides concurrent-safe access to the agent's unstructured
+// markdown workspace (PERSONA.md, MEMORY.md, and notes/).
+type WorkspaceStore interface {
+	LoadPersona() string
+	LoadMemory() string
+	Load(rel string) string
+	Notes() []string
+	List(dir string) (string, error)
+	Write(rel, content string) (string, error)
+	Edit(rel, oldText, newText string) (string, error)
+	RegisterTools(r *Registry) error
 }
 
-func ensureMemoryMarkdown(path string) error {
-	return ensureMarkdownFile(path, defaultMemoryMarkdown)
+// Workspace is the filesystem-backed WorkspaceStore rooted at a data directory.
+type Workspace struct {
+	root string
+	mu   sync.Mutex
 }
 
-func ensureMarkdownFile(path, defaultContent string) error {
-	if path == "" {
-		return nil
-	}
-	_, err := os.Stat(path)
-	if err == nil {
-		return nil
-	}
-	if !os.IsNotExist(err) {
+// NewWorkspace creates a Workspace rooted at root.
+func NewWorkspace(root string) *Workspace {
+	return &Workspace{root: filepath.Clean(root)}
+}
+
+// EnsureDefaults seeds PERSONA.md and MEMORY.md if they do not exist yet.
+func (w *Workspace) EnsureDefaults() error {
+	if err := ensureFile(filepath.Join(w.root, "PERSONA.md"), defaultPersonaMarkdown); err != nil {
 		return err
 	}
-	return atomicWriteFile(path, []byte(defaultContent), 0o600)
+	return ensureFile(filepath.Join(w.root, "MEMORY.md"), defaultMemoryMarkdown)
 }
 
-func loadPersona(path string) string {
-	return loadMarkdownFile(path, "PERSONA.md")
+// LoadPersona returns the raw contents of PERSONA.md, truncated to
+// standingContextMaxBytes if needed.
+func (w *Workspace) LoadPersona() string {
+	return loadMarkdownFile(filepath.Join(w.root, "PERSONA.md"), "PERSONA.md")
 }
 
-func loadMemory(path string) string {
-	return loadMarkdownFile(path, "MEMORY.md")
+// LoadMemory returns the raw contents of MEMORY.md, truncated to
+// standingContextMaxBytes if needed.
+func (w *Workspace) LoadMemory() string {
+	return loadMarkdownFile(filepath.Join(w.root, "MEMORY.md"), "MEMORY.md")
 }
 
-func loadMarkdownFile(path, label string) string {
-	if path == "" {
-		return ""
-	}
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) == 0 {
-		return ""
-	}
-	if len(b) > standingContextMaxBytes {
-		b = trimUTF8Bytes(b, standingContextMaxBytes)
-		return string(b) + fmt.Sprintf("\n\n… (%s truncated to %d bytes; call read_file to inspect)", label, standingContextMaxBytes)
-	}
-	return string(b)
+// Load returns the raw contents of a workspace-relative markdown file.
+func (w *Workspace) Load(rel string) string {
+	return loadMarkdownFile(filepath.Join(w.root, filepath.FromSlash(rel)), rel)
 }
 
-func trimUTF8Bytes(b []byte, limit int) []byte {
-	if len(b) <= limit {
-		return b
-	}
-	b = b[:limit]
-	for len(b) > 0 && !utf8.Valid(b) {
-		b = b[:len(b)-1]
-	}
-	return b
-}
-
-// resolveWritableWorkspacePath ensures the agent can only write/edit
-// PERSONA.md, MEMORY.md, or markdown/text files under notes/.
-// Internal files (state.json, HEARTBEAT.md, backups/, inbox/) stay protected.
-func resolveWritableWorkspacePath(root, rel string) (string, string, error) {
-	rel = strings.TrimSpace(rel)
-	if rel == "" {
-		return "", "", fmt.Errorf("path is required")
-	}
-	if filepath.IsAbs(rel) {
-		return "", "", fmt.Errorf("path must be relative to the data directory")
-	}
-	clean := filepath.ToSlash(filepath.Clean(rel))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", "", fmt.Errorf("path escapes the workspace")
-	}
-	allowed := clean == "MEMORY.md" || clean == "PERSONA.md" || (strings.HasPrefix(clean, "notes/") && clean != "notes/")
-	if !allowed {
-		return "", "", fmt.Errorf("can only write MEMORY.md, PERSONA.md, or files under notes/ (got %q)", rel)
-	}
-	abs := filepath.Clean(filepath.Join(root, filepath.FromSlash(clean)))
-	if !pathWithin(filepath.Clean(root), abs) {
-		return "", "", fmt.Errorf("path escapes the workspace")
-	}
-	return abs, clean, nil
-}
-
-// listWorkspaceNotes returns relative paths (e.g. "notes/groceries.md") for all
-// files under <root>/notes/. Returns nil when no notes exist yet.
-func listWorkspaceNotes(root string) []string {
-	if root == "" {
+// Notes returns sorted relative paths (e.g. "notes/groceries.md") for all files
+// under <root>/notes/.
+func (w *Workspace) Notes() []string {
+	if w == nil || w.root == "" {
 		return nil
 	}
-	notesDir := filepath.Join(root, "notes")
 	var out []string
-	_ = filepath.WalkDir(notesDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if strings.HasPrefix(d.Name(), ".") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return nil
-		}
-		out = append(out, filepath.ToSlash(rel))
-		return nil
+	w.walkSub("notes", func(rel string, _ fs.DirEntry) {
+		out = append(out, rel)
 	})
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
-func listWorkspaceFiles(root, dir string) (string, error) {
-	dir = strings.TrimSpace(dir)
-	cleanDir := ""
-	if dir != "" && dir != "." {
-		if filepath.IsAbs(dir) {
-			return "", fmt.Errorf("dir must be relative to the data directory")
-		}
-		cleanDir = filepath.ToSlash(filepath.Clean(dir))
-		if cleanDir == ".." || strings.HasPrefix(cleanDir, "../") {
-			return "", fmt.Errorf("dir escapes the workspace")
-		}
+// List returns a formatted listing of visible workspace files (PERSONA.md,
+// MEMORY.md, notes/*, inbox/*), optionally filtered to a relative subdirectory.
+func (w *Workspace) List(dir string) (string, error) {
+	cleanDir, err := cleanRelDir(dir)
+	if err != nil {
+		return "", err
 	}
 
 	var entries []string
-	addIfExists := func(rel string) {
-		if cleanDir != "" && !strings.HasPrefix(rel, cleanDir+"/") && rel != cleanDir {
-			return
+	for _, top := range []string{"PERSONA.md", "MEMORY.md"} {
+		if cleanDir != "" && cleanDir != top {
+			continue
 		}
-		abs := filepath.Join(root, filepath.FromSlash(rel))
-		fi, err := os.Stat(abs)
-		if err != nil || fi.IsDir() {
-			return
+		if fi, err := os.Stat(filepath.Join(w.root, top)); err == nil && !fi.IsDir() {
+			entries = append(entries, fmt.Sprintf("%s (%d bytes)", top, fi.Size()))
 		}
-		entries = append(entries, fmt.Sprintf("%s (%d bytes)", rel, fi.Size()))
 	}
 
-	addIfExists("PERSONA.md")
-	addIfExists("MEMORY.md")
-
-	walkSub := func(sub string) {
+	for _, sub := range []string{"notes", "inbox"} {
 		if cleanDir != "" && cleanDir != sub && !strings.HasPrefix(cleanDir, sub+"/") {
-			return
+			continue
 		}
-		target := filepath.Join(root, filepath.FromSlash(sub))
-		if cleanDir != "" && strings.HasPrefix(cleanDir, sub+"/") {
-			target = filepath.Join(root, filepath.FromSlash(cleanDir))
+		start := sub
+		if strings.HasPrefix(cleanDir, sub+"/") {
+			start = cleanDir
 		}
-		_ = filepath.WalkDir(target, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
-				return nil
+		w.walkSub(start, func(rel string, d fs.DirEntry) {
+			if info, err := d.Info(); err == nil {
+				entries = append(entries, fmt.Sprintf("%s (%d bytes)", rel, info.Size()))
 			}
-			if d.IsDir() || strings.HasPrefix(d.Name(), ".") {
-				return nil
-			}
-			rel, err := filepath.Rel(root, p)
-			if err != nil {
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil {
-				return nil
-			}
-			entries = append(entries, fmt.Sprintf("%s (%d bytes)", filepath.ToSlash(rel), info.Size()))
-			return nil
 		})
 	}
 
-	walkSub("notes")
-	walkSub("inbox")
-
-	sort.Strings(entries)
+	slices.Sort(entries)
 	if len(entries) == 0 {
 		return "(empty)", nil
 	}
 	return strings.Join(entries, "\n"), nil
 }
 
-func writeWorkspaceFile(root, rel, content string) (string, error) {
-	abs, clean, err := resolveWritableWorkspacePath(root, rel)
+// Write creates or overwrites a writable workspace file atomically.
+func (w *Workspace) Write(rel, content string) (string, error) {
+	abs, clean, err := w.resolveWritable(rel)
 	if err != nil {
 		return "", err
 	}
 	if len(content) > workspaceWriteMaxBytes {
 		return "", fmt.Errorf("%s would be too large", clean)
 	}
-	workspaceMu.Lock()
-	defer workspaceMu.Unlock()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return "", err
 	}
@@ -229,33 +153,37 @@ func writeWorkspaceFile(root, rel, content string) (string, error) {
 	return fmt.Sprintf("Wrote %s (%d bytes).", clean, len(content)), nil
 }
 
-func editWorkspaceFile(root, rel, oldText, newText string) (string, error) {
-	abs, clean, err := resolveWritableWorkspacePath(root, rel)
+// Edit replaces a unique substring in a writable workspace file (or appends
+// when oldText is empty).
+func (w *Workspace) Edit(rel, oldText, newText string) (string, error) {
+	abs, clean, err := w.resolveWritable(rel)
 	if err != nil {
 		return "", err
 	}
 	if oldText == "" && newText == "" {
-		return "", fmt.Errorf("old_text and new_text cannot both be empty")
+		return "", errors.New("old_text and new_text cannot both be empty")
 	}
-	workspaceMu.Lock()
-	defer workspaceMu.Unlock()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	b, err := os.ReadFile(abs)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
 	cur := string(b)
+
 	var next string
 	if oldText == "" {
 		next = cur + newText
 	} else {
-		n := strings.Count(cur, oldText)
-		if n == 0 {
+		switch n := strings.Count(cur, oldText); {
+		case n == 0:
 			return "", fmt.Errorf("old_text not found in %s", clean)
-		}
-		if n > 1 {
+		case n > 1:
 			return "", fmt.Errorf("old_text matched %d times in %s; include more context", n, clean)
+		default:
+			next = strings.Replace(cur, oldText, newText, 1)
 		}
-		next = strings.Replace(cur, oldText, newText, 1)
 	}
 	if len(next) > workspaceWriteMaxBytes {
 		return "", fmt.Errorf("%s would be too large", clean)
@@ -272,55 +200,147 @@ func editWorkspaceFile(root, rel, oldText, newText string) (string, error) {
 	return fmt.Sprintf("Updated %s (%d bytes).", clean, len(next)), nil
 }
 
-func registerWorkspaceTools(r *Registry, root string) error {
-	if err := r.Register(Tool{
-		Name:        "list_files",
-		Description: "List files in the workspace (PERSONA.md, MEMORY.md, notes/*, inbox/*). Pass an optional dir such as \"notes\" or \"inbox\".",
-		Parameters:  optionalProps(prop("dir", "string", "Optional subdirectory relative to the data directory")),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			return listWorkspaceFiles(root, stringArg(args, "dir"))
+// RegisterTools adds list_files, write_file, and edit_file to r.
+func (w *Workspace) RegisterTools(r *Registry) error {
+	tools := []Tool{
+		{
+			Name:        "list_files",
+			Description: "List files in the workspace (PERSONA.md, MEMORY.md, notes/*, inbox/*). Pass an optional dir such as \"notes\" or \"inbox\".",
+			Parameters:  optionalProps(prop("dir", "string", "Optional subdirectory relative to the data directory")),
+			Handler: func(ctx context.Context, args map[string]any) (string, error) {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				return w.List(stringArg(args, "dir"))
+			},
 		},
-	}); err != nil {
-		return err
+		{
+			Name: "write_file",
+			Description: "Create or overwrite a markdown file in the workspace (MEMORY.md, PERSONA.md, or notes/<name>.md). " +
+				"Only store user-stated facts, confirmed dates, lists, or requested tool results tagged with [who, date].",
+			Parameters: requiredProps(
+				prop("path", "string", "Relative path: MEMORY.md, PERSONA.md, or notes/<name>.md"),
+				prop("content", "string", "Full file content"),
+			),
+			Handler: func(ctx context.Context, args map[string]any) (string, error) {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				return w.Write(stringArg(args, "path"), stringArg(args, "content"))
+			},
+		},
+		{
+			Name: "edit_file",
+			Description: "Replace an exact substring in MEMORY.md, PERSONA.md, or notes/<name>.md. " +
+				"Copy old_text verbatim from the raw file text so it matches once. Empty old_text appends new_text; empty new_text removes old_text.",
+			Parameters: requiredProps(
+				prop("path", "string", "Relative path: MEMORY.md, PERSONA.md, or notes/<name>.md"),
+				prop("old_text", "string", "Exact text to replace (empty to append)"),
+				prop("new_text", "string", "Replacement text (empty to remove)"),
+			),
+			Handler: func(ctx context.Context, args map[string]any) (string, error) {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				return w.Edit(stringArg(args, "path"), stringArg(args, "old_text"), stringArg(args, "new_text"))
+			},
+		},
 	}
-
-	if err := r.Register(Tool{
-		Name: "write_file",
-		Description: "Create or overwrite a markdown file in the workspace (MEMORY.md, PERSONA.md, or notes/<name>.md). " +
-			"Only store user-stated facts, confirmed dates, lists, or requested tool results tagged with [who, date].",
-		Parameters: requiredProps(
-			prop("path", "string", "Relative path: MEMORY.md, PERSONA.md, or notes/<name>.md"),
-			prop("content", "string", "Full file content"),
-		),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			return writeWorkspaceFile(root, stringArg(args, "path"), stringArg(args, "content"))
-		},
-	}); err != nil {
-		return err
+	for _, t := range tools {
+		if err := r.Register(t); err != nil {
+			return err
+		}
 	}
+	return nil
+}
 
-	return r.Register(Tool{
-		Name: "edit_file",
-		Description: "Replace an exact substring in MEMORY.md, PERSONA.md, or notes/<name>.md. " +
-			"Copy old_text verbatim from the raw file text so it matches once. Empty old_text appends new_text; empty new_text removes old_text.",
-		Parameters: requiredProps(
-			prop("path", "string", "Relative path: MEMORY.md, PERSONA.md, or notes/<name>.md"),
-			prop("old_text", "string", "Exact text to replace (empty to append)"),
-			prop("new_text", "string", "Replacement text (empty to remove)"),
-		),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
-			if err := ctx.Err(); err != nil {
-				return "", err
+// resolveWritable ensures the agent can only write/edit PERSONA.md, MEMORY.md,
+// or files under notes/. Internal files (state.json, HEARTBEAT.md, backups/,
+// inbox/) stay protected.
+func (w *Workspace) resolveWritable(rel string) (abs, clean string, err error) {
+	rel = strings.TrimSpace(rel)
+	if rel == "" {
+		return "", "", errors.New("path is required")
+	}
+	if filepath.IsAbs(rel) {
+		return "", "", errors.New("path must be relative to the data directory")
+	}
+	clean = filepath.ToSlash(filepath.Clean(rel))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", "", errors.New("path escapes the workspace")
+	}
+	if clean != "MEMORY.md" && clean != "PERSONA.md" && (!strings.HasPrefix(clean, "notes/") || clean == "notes/") {
+		return "", "", fmt.Errorf("can only write MEMORY.md, PERSONA.md, or files under notes/ (got %q)", rel)
+	}
+	abs = filepath.Clean(filepath.Join(w.root, filepath.FromSlash(clean)))
+	if !pathWithin(w.root, abs) {
+		return "", "", errors.New("path escapes the workspace")
+	}
+	return abs, clean, nil
+}
+
+func (w *Workspace) walkSub(sub string, visit func(rel string, d fs.DirEntry)) {
+	target := filepath.Join(w.root, filepath.FromSlash(sub))
+	if _, err := os.Stat(target); err != nil {
+		return
+	}
+	_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
 			}
-			return editWorkspaceFile(root, stringArg(args, "path"), stringArg(args, "old_text"), stringArg(args, "new_text"))
-		},
+			return walkErr
+		}
+		if d.IsDir() || strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		if rel, err := filepath.Rel(w.root, p); err == nil {
+			visit(filepath.ToSlash(rel), d)
+		}
+		return nil
 	})
+}
+
+func cleanRelDir(dir string) (string, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." {
+		return "", nil
+	}
+	if filepath.IsAbs(dir) {
+		return "", errors.New("dir must be relative to the data directory")
+	}
+	clean := filepath.ToSlash(filepath.Clean(dir))
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", errors.New("dir escapes the workspace")
+	}
+	return clean, nil
+}
+
+func ensureFile(path, defaultContent string) error {
+	if path == "" {
+		return nil
+	}
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return atomicWriteFile(path, []byte(defaultContent), 0o600)
+}
+
+func loadMarkdownFile(path, label string) string {
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	if len(b) > standingContextMaxBytes {
+		b = trimToValidUTF8(b[:standingContextMaxBytes])
+		return string(b) + fmt.Sprintf("\n\n… (%s truncated to %d bytes; call read_file to inspect)", label, standingContextMaxBytes)
+	}
+	return string(b)
 }
 
 // isWorkspaceToolName reports tools that only maintain the markdown workspace.

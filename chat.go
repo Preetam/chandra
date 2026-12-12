@@ -149,9 +149,10 @@ func msgsToOpenRouter(msgs []Msg, imageRoot string, keepFrom, pdfFrom int) []ope
 	out := make([]openrouter.Message, 0, len(msgs))
 	for i, m := range msgs {
 		content := m.Content
-		if m.Role == "user" {
+		switch m.Role {
+		case "user":
 			content = wrapUserMessage(m, imageRoot)
-		} else if m.Role == "assistant" {
+		case "assistant":
 			// A stored reply may already contain a forged envelope. Drop it here so
 			// a later turn cannot treat it as something the user said.
 			content = stripAssistantEnvelopes(content)
@@ -393,7 +394,8 @@ func wrapUserMessage(m Msg, root string) string {
 			rel = legacy
 		}
 	}
-	if rel != "" {
+	switch {
+	case rel != "":
 		if strings.TrimSpace(caption) != "" {
 			b.WriteString("\n<caption>")
 			b.WriteString(xmlEscape(caption))
@@ -406,11 +408,11 @@ func wrapUserMessage(m Msg, root string) string {
 		writeAttr(&b, "mime", mime)
 		writeAttr(&b, "size", size)
 		b.WriteString("/>")
-	} else if m.Voice {
+	case m.Voice:
 		b.WriteString("\n<voice>")
 		b.WriteString(xmlEscape(caption))
 		b.WriteString("</voice>")
-	} else if caption != "" {
+	case caption != "":
 		b.WriteString("\n")
 		b.WriteString(xmlEscape(caption))
 	}
@@ -584,20 +586,30 @@ func filterPersistedTurnMsgs(msgs []Msg) []Msg {
 	return out
 }
 
-// TurnEngine runs the model completion and tool execution loop for one turn.
+// TurnEngine executes a single multi-round model completion and tool loop.
 type TurnEngine struct {
 	Client    completer
 	Model     string
 	Registry  *Registry
 	ImageRoot string
+	Workspace WorkspaceStore
 	// ReasoningEffort overrides the default "high" effort for this turn.
 	ReasoningEffort string
 }
 
+// RunTurn executes model completions and local tool calls until the model
+// produces a final reply or hits maxToolRoundLoops. It returns only the
+// messages that should be persisted to state.json alongside the user-facing
+// reply and any action awaiting /confirm.
 func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env InboundEnvelope, persona, memory string) ([]Msg, string, *PendingTool, error) {
 	tools := append(e.Registry.Definitions(), serverTools()...)
 	sysContent := buildSystemPrompt(thread, persona)
-	notes := listWorkspaceNotes(e.ImageRoot)
+	var notes []string
+	if e.Workspace != nil {
+		notes = e.Workspace.Notes()
+	} else if e.ImageRoot != "" {
+		notes = NewWorkspace(e.ImageRoot).Notes()
+	}
 
 	if i := lastUserMessageIndex(thread.Msgs); i >= 0 {
 		slog.Info("llm message",
@@ -610,17 +622,14 @@ func (e *TurnEngine) RunTurn(ctx context.Context, thread ChatThread, env Inbound
 
 	var turnMsgs []Msg
 	var pending *PendingTool
-	for round := 0; round < maxToolRoundLoops; round++ {
+	for round := range maxToolRoundLoops {
 		if err := ctx.Err(); err != nil {
 			return turnMsgs, "", pending, err
 		}
 		history := make([]Msg, 0, len(thread.Msgs)+len(turnMsgs))
 		history = append(history, thread.Msgs...)
 		history = append(history, turnMsgs...)
-		keepFrom := len(thread.Msgs) - imageAttachWindow
-		if keepFrom < 0 {
-			keepFrom = 0
-		}
+		keepFrom := max(len(thread.Msgs)-imageAttachWindow, 0)
 		msgs := assembleTurnMessages(sysContent, memory, notes, history, e.ImageRoot, keepFrom, len(thread.Msgs))
 
 		effort := e.ReasoningEffort

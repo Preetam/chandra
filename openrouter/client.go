@@ -112,7 +112,7 @@ func (c *Client) chatCompletionOnce(ctx context.Context, req *ChatCompletionRequ
 	if err != nil {
 		return nil, false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -209,7 +209,7 @@ func (c *Client) Transcribe(ctx context.Context, audio []byte, format string) (s
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -261,11 +261,11 @@ func is429Code(code any) bool {
 }
 
 func truncateBody(b []byte) string {
-	const max = 512
-	if len(b) <= max {
+	const maxLen = 512
+	if len(b) <= maxLen {
 		return string(b)
 	}
-	return string(b[:max]) + "…"
+	return string(b[:maxLen]) + "…"
 }
 
 func formatAPIError(e *APIError) string {

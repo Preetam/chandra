@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -209,9 +210,10 @@ func testLayout(t *testing.T) DataLayout {
 
 func newTestApp(t *testing.T, layout DataLayout, allowed int64, reg *Registry, llm completer) (*app, *mockBot) {
 	t.Helper()
+	ws := NewWorkspace(layout.Root)
 	if reg == nil {
 		reg = &Registry{}
-		if err := registerBuiltinTools(reg, layout); err != nil {
+		if err := registerBuiltinTools(reg, layout, ws); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -222,7 +224,18 @@ func newTestApp(t *testing.T, layout DataLayout, allowed int64, reg *Registry, l
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newApp(bot, llm, "test-model", layout, reg, map[int64]struct{}{allowed: {}}, 0, allowed, state, ctx), bot
+	return newApp(appConfig{
+		Bot:         bot,
+		LLM:         llm,
+		Model:       "test-model",
+		Layout:      layout,
+		Workspace:   ws,
+		Registry:    reg,
+		Allowed:     map[int64]struct{}{allowed: {}},
+		PrimaryUser: allowed,
+		State:       state,
+		Root:        ctx,
+	}), bot
 }
 
 func userUpdate(id, user int64, text string) Update {
@@ -244,7 +257,7 @@ func TestToolResultKeepsCallID(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			return "hi", nil
 		},
 	}))
@@ -273,7 +286,7 @@ func TestToolErrorIsReturnedToModel(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			return "", fmt.Errorf("disk full")
 		},
 	}))
@@ -291,7 +304,7 @@ func TestInvalidToolArgsAreNotRetried(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			calls++
 			return "nope", nil
 		},
@@ -309,7 +322,7 @@ func TestToolLoopBound(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			calls++
 			return "again", nil
 		},
@@ -344,7 +357,7 @@ func TestConfirmDoesNotRunUntilCommand(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "buy", Confirm: true, Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			calls++
 			return "bought tea", nil
 		},
@@ -359,8 +372,9 @@ func TestConfirmDoesNotRunUntilCommand(t *testing.T) {
 }
 
 func TestBuiltinToolsRegistered(t *testing.T) {
+	layout := testLayout(t)
 	reg := &Registry{}
-	if err := registerBuiltinTools(reg, testLayout(t)); err != nil {
+	if err := registerBuiltinTools(reg, layout, NewWorkspace(layout.Root)); err != nil {
 		t.Fatal(err)
 	}
 	names := map[string]bool{}
@@ -453,10 +467,10 @@ func TestSendMessageFallsBackWhenHTMLIsRejected(t *testing.T) {
 		}
 		bodies = append(bodies, fmt.Sprint(body["parse_mode"])+" "+fmt.Sprint(body["text"]))
 		if body["parse_mode"] == "HTML" {
-			fmt.Fprint(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`)
+			_, _ = fmt.Fprint(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`)
 			return
 		}
-		fmt.Fprint(w, `{"ok":true}`)
+		_, _ = fmt.Fprint(w, `{"ok":true}`)
 	}))
 	t.Cleanup(srv.Close)
 	bot := &TelegramBot{Token: "token", BaseURL: srv.URL}
@@ -592,7 +606,7 @@ func TestQueueThenFollowUp(t *testing.T) {
 	reg := &Registry{}
 	if err := reg.Register(Tool{
 		Name: "block", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(ctx context.Context, _ map[string]any) (string, error) {
 			entered <- struct{}{}
 			select {
 			case <-ctx.Done():
@@ -627,7 +641,7 @@ func TestCancelStopsActiveTurn(t *testing.T) {
 	reg := &Registry{}
 	if err := reg.Register(Tool{
 		Name: "block", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(ctx context.Context, _ map[string]any) (string, error) {
 			close(entered)
 			<-ctx.Done()
 			return "", ctx.Err()
@@ -652,7 +666,7 @@ func TestResetClearsConversation(t *testing.T) {
 	reg := &Registry{}
 	if err := reg.Register(Tool{
 		Name: "block", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(ctx context.Context, _ map[string]any) (string, error) {
 			close(entered)
 			<-ctx.Done()
 			return "", ctx.Err()
@@ -684,7 +698,7 @@ func TestConfirmCommandRunsOnce(t *testing.T) {
 	reg := &Registry{}
 	if err := reg.Register(Tool{
 		Name: "buy", Confirm: true, Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			mu.Lock()
 			calls++
 			mu.Unlock()
@@ -785,7 +799,7 @@ func TestCancelDropsUnconfirmedAction(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "buy", Confirm: true, Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			require.FailNow(t, "confirmed action ran after cancel")
 			return "", nil
 		},
@@ -823,11 +837,11 @@ func TestDownloadFile(t *testing.T) {
 	const token = "secret-token"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("file_id") == "bad" {
-			fmt.Fprintf(w, `{"ok":false,"description":"nope %s"}`, token)
+			_, _ = fmt.Fprintf(w, `{"ok":false,"description":"nope %s"}`, token)
 			return
 		}
 		if strings.Contains(r.URL.Path, "/getFile") {
-			fmt.Fprint(w, `{"ok":true,"result":{"file_path":"documents/note.txt","file_size":4}}`)
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"file_path":"documents/note.txt","file_size":4}}`)
 			return
 		}
 		_, _ = w.Write([]byte("note"))
@@ -860,14 +874,15 @@ func TestInboundNameStripsPath(t *testing.T) {
 
 func TestWorkspaceToolsListWriteEditAndProtectInternalFiles(t *testing.T) {
 	layout := testLayout(t)
+	ws := NewWorkspace(layout.Root)
 	require.NoError(t, os.WriteFile(layout.PersonaMD, []byte("be brief & direct"), 0o600))
 	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("## Housing & budget\n- \"buy milk\"\n"), 0o600))
 
 	reg := &Registry{}
-	require.NoError(t, registerBuiltinTools(reg, layout))
+	require.NoError(t, registerBuiltinTools(reg, layout, ws))
 
 	// System prompt loads raw PERSONA.md without XML escaping, and omits MEMORY.md.
-	prompt := buildSystemPrompt(ChatThread{}, loadPersona(layout.PersonaMD))
+	prompt := buildSystemPrompt(ChatThread{}, ws.LoadPersona())
 	require.Contains(t, prompt, "--- PERSONA.md ---\nbe brief & direct")
 	require.NotContains(t, prompt, "&amp;")
 	require.NotContains(t, prompt, "buy milk")
@@ -890,7 +905,7 @@ func TestWorkspaceToolsListWriteEditAndProtectInternalFiles(t *testing.T) {
 	// edit_file matches raw & and quotes verbatim, removes, and appends.
 	_, err = reg.Call(context.Background(), "edit_file", `{"path":"MEMORY.md","old_text":"## Housing & budget\n- \"buy milk\"\n","new_text":"## Housing & budget\n- \"bought milk\"\n"}`)
 	require.NoError(t, err)
-	require.Equal(t, "## Housing & budget\n- \"bought milk\"\n", loadMemory(layout.MemoryMD))
+	require.Equal(t, "## Housing & budget\n- \"bought milk\"\n", ws.LoadMemory())
 
 	_, err = reg.Call(context.Background(), "edit_file", `{"path":"notes/groceries.md","old_text":"","new_text":"- eggs\n"}`)
 	require.NoError(t, err)
@@ -914,11 +929,10 @@ func TestWorkspaceToolsListWriteEditAndProtectInternalFiles(t *testing.T) {
 		require.Error(t, err, "edit_file should refuse %s", bad)
 	}
 
-	// Ensure functions never overwrite existing files.
-	require.NoError(t, ensurePersonaMarkdown(layout.PersonaMD))
-	require.NoError(t, ensureMemoryMarkdown(layout.MemoryMD))
-	require.Equal(t, "be brief & direct", loadPersona(layout.PersonaMD))
-	require.Equal(t, "## Housing & budget\n- \"bought milk\"\n", loadMemory(layout.MemoryMD))
+	// EnsureDefaults never overwrites existing files.
+	require.NoError(t, ws.EnsureDefaults())
+	require.Equal(t, "be brief & direct", ws.LoadPersona())
+	require.Equal(t, "## Housing & budget\n- \"bought milk\"\n", ws.LoadMemory())
 }
 
 func TestWrapUserMessageEscapes(t *testing.T) {
@@ -964,7 +978,7 @@ func TestToolTimeoutReportedToModel(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "slow", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(ctx context.Context, _ map[string]any) (string, error) {
 			<-ctx.Done()
 			return "", ctx.Err()
 		},
@@ -1028,7 +1042,7 @@ type hearingLLM struct {
 	audio      []byte
 }
 
-func (h *hearingLLM) Transcribe(ctx context.Context, audio []byte, format string) (string, error) {
+func (h *hearingLLM) Transcribe(_ context.Context, audio []byte, format string) (string, error) {
 	h.format = format
 	h.audio = append([]byte(nil), audio...)
 	if h.transcript == "" {
@@ -1176,7 +1190,7 @@ func TestImageStaysThroughToolRound(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			return "ok", nil
 		},
 	}))
@@ -1324,7 +1338,7 @@ func TestReasoningIsPassedThroughAToolRoundAndNotSaved(t *testing.T) {
 	reg := &Registry{}
 	require.NoError(t, reg.Register(Tool{
 		Name: "echo", Parameters: optionalProps(),
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(_ context.Context, _ map[string]any) (string, error) {
 			return "hi", nil
 		},
 	}))
@@ -1429,10 +1443,10 @@ func TestSendReplyFallsBackWhenTargetIsGone(t *testing.T) {
 		_, replied := body["reply_parameters"]
 		sawReply = append(sawReply, replied)
 		if replied {
-			fmt.Fprint(w, `{"ok":false,"description":"Bad Request: message to be replied not found"}`)
+			_, _ = fmt.Fprint(w, `{"ok":false,"description":"Bad Request: message to be replied not found"}`)
 			return
 		}
-		fmt.Fprint(w, `{"ok":true}`)
+		_, _ = fmt.Fprint(w, `{"ok":true}`)
 	}))
 	t.Cleanup(srv.Close)
 	bot := &TelegramBot{Token: "token", BaseURL: srv.URL}
@@ -1494,7 +1508,7 @@ func TestHeartbeatSuppressesTelegramOnNoResponse(t *testing.T) {
 	loc := loadTimezone()
 	ptTime := time.Date(2026, time.September, 27, 7, 30, 0, 0, loc)
 
-	app.checkHeartbeatAt(context.Background(), ptTime)
+	app.checkHeartbeatAt(ptTime)
 	app.wg.Wait()
 
 	bot.AssertNotCalled(t, "SendMessage", mock.Anything, mock.Anything)
@@ -1520,7 +1534,7 @@ func TestHeartbeatDeliversProactiveMessage(t *testing.T) {
 	loc := loadTimezone()
 	ptTime := time.Date(2026, time.September, 27, 7, 30, 0, 0, loc)
 
-	app.checkHeartbeatAt(context.Background(), ptTime)
+	app.checkHeartbeatAt(ptTime)
 	app.wg.Wait()
 
 	bot.AssertExpectations(t)
@@ -1549,7 +1563,7 @@ func TestHeartbeatContextInjected(t *testing.T) {
 	loc := loadTimezone()
 	ptTime := time.Date(2026, time.September, 27, 12, 0, 0, 0, loc)
 
-	app.checkHeartbeatAt(context.Background(), ptTime)
+	app.checkHeartbeatAt(ptTime)
 	app.wg.Wait()
 
 	req := llm.request(0)
@@ -1583,17 +1597,17 @@ func TestHeartbeatDedupWithinSlot(t *testing.T) {
 	loc := loadTimezone()
 	ptTime := time.Date(2026, time.September, 27, 7, 30, 0, 0, loc)
 
-	app.checkHeartbeatAt(context.Background(), ptTime)
+	app.checkHeartbeatAt(ptTime)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
 
 	ptTime2 := time.Date(2026, time.September, 27, 7, 35, 0, 0, loc)
-	app.checkHeartbeatAt(context.Background(), ptTime2)
+	app.checkHeartbeatAt(ptTime2)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
 
 	ptTime3 := time.Date(2026, time.September, 27, 8, 30, 0, 0, loc)
-	app.checkHeartbeatAt(context.Background(), ptTime3)
+	app.checkHeartbeatAt(ptTime3)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 1)
 }
@@ -1611,13 +1625,13 @@ func TestElevenPMHeartbeatFollowsEvening(t *testing.T) {
 	evening := time.Date(2026, time.September, 27, 19, 30, 0, 0, loc)
 	night := time.Date(2026, time.September, 27, 23, 0, 0, 0, loc)
 
-	app.checkHeartbeatAt(context.Background(), evening)
+	app.checkHeartbeatAt(evening)
 	app.wg.Wait()
-	app.checkHeartbeatAt(context.Background(), night)
+	app.checkHeartbeatAt(night)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
 
-	app.checkHeartbeatAt(context.Background(), night.Add(10*time.Minute))
+	app.checkHeartbeatAt(night.Add(10 * time.Minute))
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
 }
@@ -1635,12 +1649,12 @@ func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {
 	loc := loadTimezone()
 	night := time.Date(2026, time.October, 15, 2, 30, 0, 0, loc)
 
-	app.checkHeartbeatAt(context.Background(), night)
+	app.checkHeartbeatAt(night)
 	app.wg.Wait()
 
 	bot.AssertNotCalled(t, "SendMessage", mock.Anything, mock.Anything)
 	bot.AssertNotCalled(t, "SendReply", mock.Anything, mock.Anything, mock.Anything)
-	require.Equal(t, "Sent menu last week\n", loadMemory(layout.MemoryMD))
+	require.Equal(t, "Sent menu last week\n", app.workspace.LoadMemory())
 	require.Empty(t, app.state.Threads["12345"].Msgs)
 	req := llm.request(0)
 	require.NotNil(t, req.Reasoning)
@@ -1656,7 +1670,7 @@ func TestNightlyTidyEditsMemorySilentlyAndBacksUp(t *testing.T) {
 	require.Equal(t, "Role: Chief of Staff\n", string(perBak))
 
 	// A second tick that night does not run again.
-	app.checkHeartbeatAt(context.Background(), night.Add(5*time.Minute))
+	app.checkHeartbeatAt(night.Add(5 * time.Minute))
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 2)
 }
@@ -1682,7 +1696,7 @@ func TestHeartbeatUsesMaxReasoningAndYieldsToLiveMessage(t *testing.T) {
 
 	loc := loadTimezone()
 	morning := time.Date(2026, time.December, 4, 7, 30, 0, 0, loc)
-	app.checkHeartbeatAt(context.Background(), morning)
+	app.checkHeartbeatAt(morning)
 	waitForCall(t, started)
 
 	// A live user message cancels the in-flight scheduled heartbeat and runs immediately.
@@ -1774,12 +1788,12 @@ func TestDueReminderFiresOnTimeAndCleansUp(t *testing.T) {
 	bot.On("SendMessage", int64(12345), "[[Alex|1000000001]] Bring the screwdriver today.").Return(nil).Once()
 
 	// Not due at 08:59 -> no call.
-	app.checkHeartbeatAt(context.Background(), before)
+	app.checkHeartbeatAt(before)
 	app.wg.Wait()
 	llm.AssertNumberOfCalls(t, "ChatCompletion", 0)
 
 	// Due at 09:00 -> fires outside heartbeat slots and cleans up notes/reminders.md.
-	app.checkHeartbeatAt(context.Background(), atDue)
+	app.checkHeartbeatAt(atDue)
 	app.wg.Wait()
 	bot.AssertExpectations(t)
 	require.False(t, hasDueReminder(layout.RemindersMD, atDue.Add(time.Minute)))
@@ -1805,7 +1819,7 @@ func TestMemoryCommandRunsDeepPassWithoutBlockingChat(t *testing.T) {
 	waitForCall(t, started)
 	app.wg.Wait()
 	require.Equal(t, "max", llm.request(0).Reasoning.Effort)
-	require.Equal(t, "Sent menu last week\n", loadMemory(layout.MemoryMD))
+	require.Equal(t, "Sent menu last week\n", app.workspace.LoadMemory())
 	require.Empty(t, app.state.Threads["7"].Msgs)
 
 	app.acceptUpdate(userUpdate(2, 7, "still here"))
@@ -1980,9 +1994,10 @@ func TestEnvelopeOnlyAssistantStaysSilent(t *testing.T) {
 
 func TestStandingToolCallsAreNotPersistedInTranscript(t *testing.T) {
 	layout := testLayout(t)
+	ws := NewWorkspace(layout.Root)
 	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: payroll\n"), 0o600))
 	reg := &Registry{}
-	require.NoError(t, registerBuiltinTools(reg, layout))
+	require.NoError(t, registerBuiltinTools(reg, layout, ws))
 
 	// Even if the model emits intermediate prose alongside edit_file, only the final
 	// reply should persist (preventing duplicate assistant bubbles in state.json).
@@ -1996,7 +2011,7 @@ func TestStandingToolCallsAreNotPersistedInTranscript(t *testing.T) {
 	msgs, reply, _, err := chatWithTools(context.Background(), llm, "m", thread, InboundEnvelope{}, reg, "", "Open: payroll\n", layout.Root)
 	require.NoError(t, err)
 	require.Equal(t, "Payroll marked done.", reply)
-	require.Equal(t, "Payroll: done\n", loadMemory(layout.MemoryMD))
+	require.Equal(t, "Payroll: done\n", ws.LoadMemory())
 	require.Len(t, msgs, 1)
 	require.Equal(t, "assistant", msgs[0].Role)
 	require.Equal(t, "Payroll marked done.", msgs[0].Content)
@@ -2141,7 +2156,7 @@ func TestBackupStandingFileSkipsEmptyAndMissing(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, wrote)
 	_, statErr := os.Stat(dir)
-	require.True(t, os.IsNotExist(statErr), "nothing to back up, so no directory either")
+	require.True(t, errors.Is(statErr, os.ErrNotExist), "nothing to back up, so no directory either")
 
 	wrote, err = backupStandingFile("", dir, "MEMORY", now, 30)
 	require.NoError(t, err)
@@ -2149,4 +2164,53 @@ func TestBackupStandingFileSkipsEmptyAndMissing(t *testing.T) {
 	wrote, err = backupStandingFile(src, "", "MEMORY", now, 30)
 	require.NoError(t, err)
 	require.False(t, wrote)
+}
+
+// mockWorkspace is a testify/mock implementation of WorkspaceStore for testing
+// TurnEngine and app behavior without filesystem I/O.
+type mockWorkspace struct {
+	mock.Mock
+}
+
+func (m *mockWorkspace) LoadPersona() string    { return m.Called().String(0) }
+func (m *mockWorkspace) LoadMemory() string     { return m.Called().String(0) }
+func (m *mockWorkspace) Load(rel string) string { return m.Called(rel).String(0) }
+func (m *mockWorkspace) Notes() []string        { return m.Called().Get(0).([]string) }
+func (m *mockWorkspace) List(dir string) (string, error) {
+	args := m.Called(dir)
+	return args.String(0), args.Error(1)
+}
+func (m *mockWorkspace) Write(rel, content string) (string, error) {
+	args := m.Called(rel, content)
+	return args.String(0), args.Error(1)
+}
+func (m *mockWorkspace) Edit(rel, oldText, newText string) (string, error) {
+	args := m.Called(rel, oldText, newText)
+	return args.String(0), args.Error(1)
+}
+func (m *mockWorkspace) RegisterTools(r *Registry) error { return m.Called(r).Error(0) }
+
+func TestTurnEngineInjectsNotesFromMockWorkspace(t *testing.T) {
+	ws := &mockWorkspace{}
+	ws.Test(t)
+	t.Cleanup(func() { ws.AssertExpectations(t) })
+	ws.On("Notes").Return([]string{"notes/budget.md", "notes/groceries.md"}).Once()
+
+	llm := newMockLLM(t)
+	expectText(llm, "Got it.")
+
+	engine := &TurnEngine{
+		Client:    llm,
+		Model:     "m",
+		Registry:  &Registry{},
+		Workspace: ws,
+	}
+	thread := ChatThread{Msgs: []Msg{{Role: "user", Content: "status", Sender: "P"}}}
+	_, reply, _, err := engine.RunTurn(context.Background(), thread, InboundEnvelope{}, "Concise.", "Open: dental.")
+	require.NoError(t, err)
+	require.Equal(t, "Got it.", reply)
+
+	req := llm.request(0)
+	require.Contains(t, req.Messages[1].Content, "Workspace notes: notes/budget.md, notes/groceries.md")
+	require.Contains(t, req.Messages[1].Content, "Open: dental.")
 }

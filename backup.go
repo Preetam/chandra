@@ -2,12 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -31,12 +32,12 @@ func backupStandingFile(src, dir, prefix string, now time.Time, keep int) (bool,
 	dst := filepath.Join(dir, prefix+"-"+now.Format("2006-01-02")+".md")
 	if _, err := os.Stat(dst); err == nil {
 		return false, nil
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
 	b, err := os.ReadFile(src)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
@@ -68,7 +69,7 @@ func pruneStandingBackups(dir string, keep int) error {
 			names = append(names, e.Name())
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for len(names) > keep {
 		if err := os.Remove(filepath.Join(dir, names[0])); err != nil {
 			return err

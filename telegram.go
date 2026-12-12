@@ -116,7 +116,7 @@ func (b *TelegramBot) GetUpdates(ctx context.Context, offset int64) ([]Update, e
 		}
 		return nil, b.redactErr("getUpdates", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -297,7 +297,7 @@ func (b *TelegramBot) postJSON(method string, body map[string]any) error {
 	if err != nil {
 		return b.redactErr(method, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
@@ -328,7 +328,7 @@ func (b *TelegramBot) sendMultipart(method, field string, chatID int64, path str
 	if err != nil {
 		return fmt.Errorf("%s: open file: %w", method, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
@@ -356,7 +356,7 @@ func (b *TelegramBot) sendMultipart(method, field string, chatID int64, path str
 	if err != nil {
 		return b.redactErr(method, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
@@ -393,7 +393,7 @@ func (b *TelegramBot) DownloadFile(ctx context.Context, fileID, dest string, max
 		}
 		return b.redactErr("getFile", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return b.redactErr("getFile", err)
@@ -430,7 +430,7 @@ func (b *TelegramBot) DownloadFile(ctx context.Context, fileID, dest string, max
 		}
 		return b.redactErr("download", err)
 	}
-	defer fileResp.Body.Close()
+	defer func() { _ = fileResp.Body.Close() }()
 	if fileResp.StatusCode != http.StatusOK {
 		return b.redactErr("download", fmt.Errorf("HTTP %d", fileResp.StatusCode))
 	}
@@ -439,14 +439,14 @@ func (b *TelegramBot) DownloadFile(ctx context.Context, fileID, dest string, max
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	n, err := io.Copy(f, io.LimitReader(fileResp.Body, maxBytes+1))
 	if err != nil {
-		os.Remove(dest)
+		_ = os.Remove(dest)
 		return b.redactErr("download", err)
 	}
 	if maxBytes > 0 && n > maxBytes {
-		os.Remove(dest)
+		_ = os.Remove(dest)
 		return fmt.Errorf("file is too large")
 	}
 	return nil
@@ -469,33 +469,33 @@ func runTypingLoop(ctx context.Context, bot messenger, chatID int64) {
 // splitTelegramText breaks a reply into messages Telegram will accept.
 // A failed later part is not retried by the caller; earlier parts may already
 // have been delivered.
-func splitTelegramText(s string, max int) []string {
+func splitTelegramText(s string, limit int) []string {
 	if isNoResponse(s) {
 		return nil
 	}
 	if strings.TrimSpace(s) == "" {
 		return []string{ensureTelegramReply(s)}
 	}
-	if max < 1 {
-		max = telegramSplitLen
+	if limit < 1 {
+		limit = telegramSplitLen
 	}
 	var parts []string
 	for len(s) > 0 {
-		if len(s) <= max {
+		if len(s) <= limit {
 			parts = append(parts, s)
 			break
 		}
-		cut := max
+		cut := limit
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
 			cut--
 		}
 		if cut == 0 {
-			cut = max
+			cut = limit
 		}
 		window := s[:cut]
-		if i := strings.LastIndex(window, "\n"); i >= max/2 {
+		if i := strings.LastIndex(window, "\n"); i >= limit/2 {
 			cut = i + 1
-		} else if i := strings.LastIndex(window, " "); i >= max/2 {
+		} else if i := strings.LastIndex(window, " "); i >= limit/2 {
 			cut = i + 1
 		}
 		part := strings.TrimRight(s[:cut], "\n")
@@ -506,18 +506,6 @@ func splitTelegramText(s string, max int) []string {
 		s = strings.TrimLeft(s[cut:], "\n")
 	}
 	return parts
-}
-
-func truncateTelegramText(s string, max int) string {
-	if max <= 0 || len(s) <= max {
-		return s
-	}
-	const suffix = "…"
-	room := max - len(suffix)
-	if room < 1 {
-		return suffix[:max]
-	}
-	return s[:room] + suffix
 }
 
 func formatTelegramError(err error) string {

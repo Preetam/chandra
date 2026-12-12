@@ -82,7 +82,7 @@ func visionMIME(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	_, format, err := image.DecodeConfig(f)
 	if err != nil {
 		return "", err

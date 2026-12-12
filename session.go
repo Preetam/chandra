@@ -32,13 +32,30 @@ type chatRun struct {
 	heartbeat bool
 }
 
-// app is one process: Telegram updates in, one active turn per chat, state on disk.
+// appConfig groups the dependencies required to construct an app.
+type appConfig struct {
+	Bot         messenger
+	LLM         completer
+	Model       string
+	Layout      DataLayout
+	Workspace   WorkspaceStore
+	Registry    *Registry
+	Allowed     map[int64]struct{}
+	GroupID     int64
+	PrimaryUser int64
+	State       *State
+	Root        context.Context
+}
+
+// app coordinates Telegram updates, per-chat turn serialization, scheduled
+// check-ins, and state persistence for one bot process.
 type app struct {
 	mu             sync.Mutex
 	bot            messenger
 	llm            completer
 	model          string
 	layout         DataLayout
+	workspace      WorkspaceStore
 	registry       *Registry
 	allowed        map[int64]struct{}
 	groupID        int64
@@ -56,41 +73,47 @@ type app struct {
 	wg     sync.WaitGroup
 }
 
-func newApp(bot messenger, llm completer, model string, layout DataLayout, reg *Registry, allowed map[int64]struct{}, groupID int64, primaryUser int64, state *State, root context.Context) *app {
-	primaryChat := groupID
-	if primaryChat == 0 {
-		primaryChat = primaryUser
+func newApp(cfg appConfig) *app {
+	ws := cfg.Workspace
+	if ws == nil {
+		ws = NewWorkspace(cfg.Layout.Root)
 	}
-	if primaryChat == 0 && len(allowed) == 1 {
-		for id := range allowed {
+	primaryChat := cfg.GroupID
+	if primaryChat == 0 {
+		primaryChat = cfg.PrimaryUser
+	}
+	if primaryChat == 0 && len(cfg.Allowed) == 1 {
+		for id := range cfg.Allowed {
 			primaryChat = id
 		}
 	}
-	app := &app{
-		bot:           bot,
-		llm:           llm,
-		model:         model,
-		layout:        layout,
-		registry:      reg,
-		allowed:       allowed,
-		groupID:       groupID,
+	a := &app{
+		bot:           cfg.Bot,
+		llm:           cfg.LLM,
+		model:         cfg.Model,
+		layout:        cfg.Layout,
+		workspace:     ws,
+		registry:      cfg.Registry,
+		allowed:       cfg.Allowed,
+		groupID:       cfg.GroupID,
 		primaryChatID: primaryChat,
-		state:         state,
-		root:          root,
+		state:         cfg.State,
+		root:          cfg.Root,
 		runs:          map[string]*chatRun{},
 		queues:        map[string][]Update{},
 		gen:           map[string]int{},
 		engine: &TurnEngine{
-			Client:    llm,
-			Model:     model,
-			Registry:  reg,
-			ImageRoot: layout.Root,
+			Client:    cfg.LLM,
+			Model:     cfg.Model,
+			Registry:  cfg.Registry,
+			ImageRoot: cfg.Layout.Root,
+			Workspace: ws,
 		},
 	}
-	if t, ok := llm.(transcriber); ok {
-		app.speech = t
+	if t, ok := cfg.LLM.(transcriber); ok {
+		a.speech = t
 	}
-	return app
+	return a
 }
 
 func (a *app) offset() int64 {
@@ -108,20 +131,19 @@ func (a *app) busyCount() int {
 func parseUserID(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return 0, fmt.Errorf("set it to your numeric Telegram user id")
+		return 0, errors.New("set it to your numeric Telegram user id")
 	}
 	id, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || id <= 0 {
-		return 0, fmt.Errorf("must be a positive integer")
+		return 0, errors.New("must be a positive integer")
 	}
 	return id, nil
 }
 
 // parseUserIDs reads a comma-separated allowlist. A single id still works.
 func parseUserIDs(s string) (map[int64]struct{}, error) {
-	parts := strings.Split(s, ",")
-	out := make(map[int64]struct{}, len(parts))
-	for _, part := range parts {
+	out := map[int64]struct{}{}
+	for part := range strings.SplitSeq(s, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -133,20 +155,18 @@ func parseUserIDs(s string) (map[int64]struct{}, error) {
 		out[id] = struct{}{}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("set it to your numeric Telegram user id")
+		return nil, errors.New("set it to your numeric Telegram user id")
 	}
 	return out, nil
 }
 
 func firstUserID(s string) int64 {
-	parts := strings.Split(s, ",")
-	for _, part := range parts {
+	for part := range strings.SplitSeq(s, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
 		}
-		id, err := parseUserID(part)
-		if err == nil && id > 0 {
+		if id, err := parseUserID(part); err == nil && id > 0 {
 			return id
 		}
 	}
@@ -162,7 +182,7 @@ func parseGroupID(s string) (int64, error) {
 	}
 	id, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || id >= 0 {
-		return 0, fmt.Errorf("must be the negative group chat id")
+		return 0, errors.New("must be the negative group chat id")
 	}
 	return id, nil
 }
@@ -187,68 +207,62 @@ func commandOf(text string) string {
 // The offset is saved before any tool runs, so a retry of the same update
 // does not repeat a side effect.
 func (a *app) acceptUpdate(u Update) {
+	chatID, reply := a.routeUpdate(u)
+	if reply != "" {
+		_ = a.bot.SendMessage(chatID, reply)
+	}
+}
+
+func (a *app) routeUpdate(u Update) (replyChatID int64, reply string) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	if u.UpdateID < a.state.Offset {
-		a.mu.Unlock()
-		return
+		return 0, ""
 	}
 	prev := a.state.Offset
 	a.state.Offset = u.UpdateID + 1
 	if err := a.layout.SaveState(a.state); err != nil {
 		a.state.Offset = prev
-		a.mu.Unlock()
 		slog.Error("save state", "err", err.Error())
-		return
+		return 0, ""
 	}
 
 	msg := u.Message
 	if msg == nil {
-		a.mu.Unlock()
-		return
+		return 0, ""
 	}
 	if !a.allowedMessage(msg) {
-		chatID := msg.Chat.ID
-		userID := int64(0)
+		var userID int64
 		if msg.From != nil {
 			userID = msg.From.ID
 		}
-		a.mu.Unlock()
-		slog.Info("rejected update", "user_id", userID, "chat_id", chatID, "chat_type", msg.Chat.Type)
-		_ = a.bot.SendMessage(chatID, "This bot is private.")
-		return
+		slog.Info("rejected update", "user_id", userID, "chat_id", msg.Chat.ID, "chat_type", msg.Chat.Type)
+		return msg.Chat.ID, "This bot is private."
 	}
 	if strings.TrimSpace(messageText(msg)) == "" && !hasAttachment(msg) {
-		a.mu.Unlock()
-		return
+		return 0, ""
 	}
 
 	chatKey := strconv.FormatInt(msg.Chat.ID, 10)
 	switch commandOf(messageText(msg)) {
 	case "cancel":
 		wasBusy, hadPending := a.cancelChatLocked(chatKey)
-		a.mu.Unlock()
-		if !wasBusy {
-			if hadPending {
-				_ = a.bot.SendMessage(msg.Chat.ID, "Cancelled.")
-			} else {
-				_ = a.bot.SendMessage(msg.Chat.ID, "Nothing is running.")
-			}
+		if wasBusy {
+			return 0, ""
 		}
-		return
+		if hadPending {
+			return msg.Chat.ID, "Cancelled."
+		}
+		return msg.Chat.ID, "Nothing is running."
 	case "reset":
 		a.resetChatLocked(chatKey)
-		a.mu.Unlock()
-		_ = a.bot.SendMessage(msg.Chat.ID, "Conversation cleared.")
-		return
+		return msg.Chat.ID, "Conversation cleared."
 	case "memory":
-		started := a.startMemoryPassLocked(msg.Chat.ID, time.Now())
-		a.mu.Unlock()
-		if started {
-			_ = a.bot.SendMessage(msg.Chat.ID, "Updating memory.")
-		} else {
-			_ = a.bot.SendMessage(msg.Chat.ID, "Memory update is already running.")
+		if a.startMemoryPassLocked(msg.Chat.ID, time.Now()) {
+			return msg.Chat.ID, "Updating memory."
 		}
-		return
+		return msg.Chat.ID, "Memory update is already running."
 	}
 
 	if run, busy := a.runs[chatKey]; busy {
@@ -259,16 +273,13 @@ func (a *app) acceptUpdate(u Update) {
 		}
 		q := a.queues[chatKey]
 		if len(q) >= maxQueuedPerChat {
-			a.mu.Unlock()
-			_ = a.bot.SendMessage(msg.Chat.ID, "Still working on an earlier message, and the queue is full. Send /cancel to stop it.")
-			return
+			return msg.Chat.ID, "Still working on an earlier message, and the queue is full. Send /cancel to stop it."
 		}
 		a.queues[chatKey] = append(q, u)
-		a.mu.Unlock()
-		return
+		return 0, ""
 	}
 	a.launchLocked(chatKey, u)
-	a.mu.Unlock()
+	return 0, ""
 }
 
 func (a *app) allowedMessage(msg *Message) bool {
@@ -320,15 +331,15 @@ func (a *app) resetChatLocked(chatKey string) {
 	_ = a.layout.SaveState(a.state)
 }
 
-func (a *app) launchLocked(chatKey string, u Update) {
+func (a *app) startRunLocked(chatKey string, preemptible bool, fn func(ctx context.Context, gen int)) {
 	ctx, cancel := context.WithCancel(a.root)
 	gen := a.gen[chatKey]
-	a.runs[chatKey] = &chatRun{cancel: cancel, gen: gen}
+	a.runs[chatKey] = &chatRun{cancel: cancel, gen: gen, heartbeat: preemptible}
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		defer cancel()
-		a.runTurn(ctx, chatKey, gen, u)
+		fn(ctx, gen)
 
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -347,6 +358,12 @@ func (a *app) launchLocked(chatKey string, u Update) {
 		a.queues[chatKey] = q[1:]
 		a.launchLocked(chatKey, next)
 	}()
+}
+
+func (a *app) launchLocked(chatKey string, u Update) {
+	a.startRunLocked(chatKey, false, func(ctx context.Context, gen int) {
+		a.runTurn(ctx, chatKey, gen, u)
+	})
 }
 
 func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
@@ -439,7 +456,7 @@ func (a *app) runTurn(ctx context.Context, chatKey string, gen int, u Update) {
 	}
 	sink := &FileSink{}
 	turnCtx = WithFileSink(turnCtx, sink)
-	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, loadPersona(a.layout.PersonaMD), loadMemory(a.layout.MemoryMD))
+	turnMsgs, reply, pending, err := a.engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory())
 	// A turn that did not finish must not leave a confirmable action behind.
 	if err != nil || ctx.Err() != nil {
 		pending = nil
@@ -517,11 +534,12 @@ func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u Update)
 	callCtx = WithFileSink(callCtx, sink)
 	out, err := a.registry.Call(callCtx, pending.Name, pending.Args)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		switch {
+		case errors.Is(err, context.Canceled):
 			out = "Cancelled."
-		} else if errors.Is(err, context.DeadlineExceeded) {
+		case errors.Is(err, context.DeadlineExceeded):
 			out = "Error: timed out"
-		} else {
+		default:
 			out = "Error: " + clipToolErr(err)
 		}
 	}
@@ -629,13 +647,13 @@ func replyTarget(m *Message) (id int, sender, text string, ok bool) {
 	return parent.MessageID, senderLabel(parent), trimQuote(messageText(parent), replyQuoteRunes), true
 }
 
-func trimQuote(s string, max int) string {
+func trimQuote(s string, limit int) string {
 	s = strings.TrimSpace(s)
 	r := []rune(s)
-	if max <= 0 || len(r) <= max {
+	if limit <= 0 || len(r) <= limit {
 		return s
 	}
-	return strings.TrimSpace(string(r[:max])) + "…"
+	return strings.TrimSpace(string(r[:limit])) + "…"
 }
 
 func messageText(m *Message) string {
@@ -770,7 +788,7 @@ func (a *app) voiceText(ctx context.Context, msg *Message, caption string) (stri
 	if err := a.bot.DownloadFile(ctx, att.FileID, dest, maxOutboundBytes); err != nil {
 		return "", savedFile{}, err
 	}
-	defer os.Remove(dest)
+	defer func() { _ = os.Remove(dest) }()
 	audio, err := os.ReadFile(dest)
 	if err != nil {
 		return "", savedFile{}, err

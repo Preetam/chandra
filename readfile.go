@@ -111,7 +111,7 @@ func sniffedImage(path string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	_, format, err := image.DecodeConfig(f)
 	if err != nil {
 		return "", false
@@ -133,7 +133,7 @@ func isPDF(path string) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	buf := make([]byte, 5)
 	n, _ := io.ReadFull(f, buf)
 	return bytes.HasPrefix(buf[:n], []byte("%PDF"))
@@ -144,7 +144,7 @@ func readTextPrefix(path string, size int64) (text string, truncated, ok bool) {
 	if err != nil {
 		return "", false, false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, maxReadTextBytes+1))
 	if err != nil {
 		return "", false, false

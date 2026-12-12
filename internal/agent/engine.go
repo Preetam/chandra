@@ -16,25 +16,31 @@ type Engine struct {
 	Model     string
 	Registry  *Registry
 	Workspace workspace.Store
-	// ReasoningEffort overrides the default "high" effort for this turn.
+	// ReasoningEffort overrides the default "max" effort for this turn.
 	ReasoningEffort string
+	// MaxRounds overrides MaxToolRoundLoops when positive (e.g. for consolidation).
+	MaxRounds int
 	// ReadOnlyTools omits write_file and edit_file from tool definitions
 	// (used for daytime heartbeats so they cannot attempt routine edits).
 	ReadOnlyTools bool
 }
 
 // RunTurn executes model completions and local tool calls until the model
-// produces a final reply or hits MaxToolRoundLoops.
+// produces a final reply or hits the configured round limit.
 func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope, persona, memory string) (TurnOutcome, error) {
 	tools := append(e.toolDefinitions(), ServerTools()...)
 	sysPrompt := BuildSystemPrompt(thread, persona)
 	notes := e.workspaceNotes()
 	logInboundUser(thread.Msgs, env)
 
+	maxRounds := e.MaxRounds
+	if maxRounds <= 0 {
+		maxRounds = MaxToolRoundLoops
+	}
 	var outcome TurnOutcome
 	var turnMsgs []Message
 
-	for round := range MaxToolRoundLoops {
+	for round := range maxRounds {
 		if err := ctx.Err(); err != nil {
 			outcome.Persisted = turnMsgs
 			return outcome, err
@@ -59,7 +65,7 @@ func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope
 		}
 	}
 	outcome.Persisted = turnMsgs
-	return outcome, fmt.Errorf("tool loop exceeded %d rounds", MaxToolRoundLoops)
+	return outcome, fmt.Errorf("tool loop exceeded %d rounds", maxRounds)
 }
 
 func (e *Engine) workspaceNotes() []string {
@@ -92,7 +98,7 @@ func (e *Engine) buildRequest(sysPrompt, memory string, notes []string, prior, t
 
 	effort := e.ReasoningEffort
 	if effort == "" {
-		effort = EffortHigh
+		effort = EffortMax
 	}
 	return &openrouter.ChatCompletionRequest{
 		Model:        e.Model,

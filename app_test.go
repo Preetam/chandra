@@ -270,8 +270,8 @@ func TestHeartbeatSlotsMaxReasoningAndLivePreemption(t *testing.T) {
 	a.wg.Wait()
 
 	require.Equal(t, 2, llm.calls())
-	require.Equal(t, "max", llm.request(0).Reasoning.Effort)
-	require.Equal(t, "high", llm.request(1).Reasoning.Effort)
+	require.Equal(t, agent.EffortMax, llm.request(0).Reasoning.Effort)
+	require.Equal(t, agent.EffortMax, llm.request(1).Reasoning.Effort)
 	require.Len(t, a.state.Threads["7"].Msgs, 2)
 }
 

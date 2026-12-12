@@ -223,6 +223,7 @@ func (a *app) runNightlyTidyTurn(ctx context.Context, chatID int64, now time.Tim
 	env := agent.InboundEnvelope{Timestamp: now, ChatID: chatID, Sender: agent.SenderSystem, Channel: "nightly_tidy"}
 	engine := *a.engine
 	engine.ReasoningEffort = agent.EffortMax
+	engine.MaxRounds = agent.MaxMaintenanceRoundLoops
 	if _, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory()); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			logModelErr(err)
@@ -290,6 +291,7 @@ func (a *app) runIdleConsolidationTurn(ctx context.Context, chatKey string, chat
 	env := agent.InboundEnvelope{Timestamp: now, ChatID: chatID, Sender: agent.SenderSystem, Channel: "idle_tidy"}
 	engine := *a.engine
 	engine.ReasoningEffort = agent.EffortMax
+	engine.MaxRounds = agent.MaxMaintenanceRoundLoops
 	if _, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory()); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			logModelErr(err)
@@ -352,7 +354,7 @@ func (a *app) runReminderTurn(ctx context.Context, chatKey string, chatID int64,
 		channel:   "reminder",
 		prompt:    agent.BuildReminderPrompt(now, reminders),
 		marker:    fmt.Sprintf("[Reminder] Current time: %s", now.Format("Monday, Jan 02, 2006 15:04 MST")),
-		effort:    agent.EffortHigh,
+		effort:    agent.EffortMax,
 		timeout:   agent.TurnTimeout,
 		silentLog: "reminder check completed silently",
 	})

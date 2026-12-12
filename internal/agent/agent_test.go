@@ -206,7 +206,7 @@ func TestEngineRunTurnWithMockWorkspaceAndConfirmation(t *testing.T) {
 	require.NotNil(t, out.Pending)
 	require.Equal(t, "buy", out.Pending.Name)
 	require.Equal(t, "Reply /confirm.", out.Reply)
-	require.Equal(t, "high", llm.request(0).Reasoning.Effort)
+	require.Equal(t, agent.EffortMax, llm.request(0).Reasoning.Effort)
 	require.Contains(t, llm.request(0).Messages[1].Content, "Workspace notes: notes/groceries.md")
 }
 

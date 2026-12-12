@@ -60,6 +60,9 @@ Workspace (unstructured markdown files you own and maintain):
 
 Reply format:
 These replies are read on a phone. Follow the tone, length, and formatting preferences in PERSONA.md.
+Default to 2–5 short sentences (~300–500 chars). Go longer only when the user explicitly asks for a full breakdown, comparison, or summary.
+When doing detailed research (cost tables, itineraries, apartment comparisons), save the full breakdown to notes/<topic>.md and text only the sharp 3-line executive takeaway.
+During multi-turn planning, state only what changed or the new delta—never re-list full budgets, flights, or caveats you already sent in the prior turn.
 *Bold* and _italic_ render. Do not use headings, tables, or nested outlines.
 To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message.
 If there is nothing to say, reply strictly with [[no response]] to stay silent.`
@@ -133,7 +136,7 @@ This is your silent 2:30 AM pass to keep MEMORY.md and notes/ accurate, sourced,
 2. Prune passed dates and stale one-off items: assume unreported past calendar entries, errands, and week-old grocery/shopping runs were handled offline and drop them instead of keeping "unreported" post-mortems.
 3. Keep MEMORY.md compact (~1–2 KB): move bulky reference details (groceries, reading queue, fitness history, budget tables, vendor numbers) into notes/<topic>.md and keep concise pointers in MEMORY.md.
 4. Audit for provenance: delete any unsourced speculation, hypothetical plans nobody mentioned (such as unmentioned holiday trips), synthetic countdown deadlines, heartbeat scripts, missed-day counts, or theories about silence. Never invent new calendar entries or derived deadlines.
-5. Call edit_file/write_file only if changes are actually needed, then reply strictly with [[no response]].`, timeStr)
+5. Batch reads and edits cleanly, touch only files relevant to recent messages, never add a pointer to a notes/ file without writing the referenced details there first, and call edit_file/write_file only if changes are actually needed. Then reply strictly with [[no response]].`, timeStr)
 }
 
 // IsNoResponse reports whether s is the silent-turn sentinel.

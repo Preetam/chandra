@@ -1,0 +1,118 @@
+package telegram_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Preetam/chandra/internal/telegram"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFormatHTMLAndPlainText(t *testing.T) {
+	in := "# Plan\nTell [[Alex|8812]] *now* about _milk_ & **eggs**."
+	got := telegram.FormatHTML(in)
+	require.Contains(t, got, "<b>Plan</b>")
+	require.Contains(t, got, `<a href="tg://user?id=8812">Alex</a>`)
+	require.Contains(t, got, "<b>now</b>")
+	require.Contains(t, got, "<i>milk</i>")
+	require.Contains(t, got, "&amp;")
+	require.Contains(t, got, "<b>eggs</b>")
+	require.Equal(t, "Ping Alex now", telegram.PlainText("Ping [[Alex|8812]] now"))
+}
+
+func TestSplitTextBoundariesAndSentinel(t *testing.T) {
+	require.Nil(t, telegram.SplitText("[[no response]]", 100))
+	require.Equal(t, []string{"(No response)"}, telegram.SplitText("   ", 100))
+
+	parts := telegram.SplitText("alpha beta\ngamma delta", 12)
+	require.Equal(t, []string{"alpha beta", "gamma delta"}, parts)
+}
+
+func TestSendMessageFallsBackToPlainAndDropsDeletedReply(t *testing.T) {
+	var modes []string
+	var replied []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		modes = append(modes, fmt.Sprint(body["parse_mode"]))
+		_, hasReply := body["reply_parameters"]
+		replied = append(replied, hasReply)
+		switch {
+		case body["parse_mode"] == "HTML":
+			_, _ = fmt.Fprint(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`)
+		case hasReply:
+			_, _ = fmt.Fprint(w, `{"ok":false,"description":"Bad Request: message to be replied not found"}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"ok":true}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	bot := &telegram.Bot{Token: "tok", BaseURL: srv.URL}
+	require.NoError(t, bot.SendReply(1, "Hello *world*", 10))
+	require.Equal(t, []string{"HTML", "<nil>", "HTML", "<nil>"}, modes)
+	require.Equal(t, []bool{true, true, false, false}, replied)
+}
+
+func TestDownloadFileRedactsTokenAndEnforcesLimit(t *testing.T) {
+	const token = "secret-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("file_id") == "bad" {
+			_, _ = fmt.Fprintf(w, `{"ok":false,"description":"nope %s"}`, token)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/getFile") {
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"file_path":"documents/note.txt","file_size":4}}`)
+			return
+		}
+		_, _ = w.Write([]byte("note"))
+	}))
+	t.Cleanup(srv.Close)
+
+	bot := &telegram.Bot{Token: token, BaseURL: srv.URL}
+	dest := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, bot.DownloadFile(context.Background(), "fid", dest, 100))
+	body, err := os.ReadFile(dest)
+	require.NoError(t, err)
+	require.Equal(t, "note", string(body))
+
+	err = bot.DownloadFile(context.Background(), "bad", filepath.Join(t.TempDir(), "nope"), 100)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), token)
+}
+
+func TestClassifyAttachmentAndCommands(t *testing.T) {
+	require.Equal(t, "cancel", telegram.Command("/Cancel@ChandraBot now"))
+	require.Equal(t, "", telegram.Command("hello"))
+
+	voice := telegram.ClassifyAttachment(&telegram.Message{Voice: &telegram.Voice{FileID: "v1", FileSize: 100}}, 1000)
+	require.Equal(t, telegram.AttachmentVoice, voice.Kind)
+	require.Equal(t, "voice.ogg", voice.Name)
+
+	imgDoc := telegram.ClassifyAttachment(&telegram.Message{Document: &telegram.Document{FileID: "d1", FileName: "pic.PNG"}}, 1000)
+	require.Equal(t, telegram.AttachmentImageDoc, imgDoc.Kind)
+
+	pdfDoc := telegram.ClassifyAttachment(&telegram.Message{Document: &telegram.Document{FileID: "d2", FileName: "lab.pdf", MimeType: "application/pdf"}}, 1000)
+	require.Equal(t, telegram.AttachmentFile, pdfDoc.Kind)
+
+	photo := telegram.ClassifyAttachment(&telegram.Message{
+		Photo: []telegram.PhotoSize{
+			{FileID: "small", FileSize: 100},
+			{FileID: "best", FileSize: 800},
+			{FileID: "huge", FileSize: 2000},
+		},
+	}, 1000)
+	require.Equal(t, telegram.AttachmentPhoto, photo.Kind)
+	require.Equal(t, "best", photo.FileID)
+
+	tooBig := telegram.ClassifyAttachment(&telegram.Message{Photo: []telegram.PhotoSize{{FileID: "huge", FileSize: 2000}}}, 1000)
+	require.Equal(t, telegram.AttachmentPhoto, tooBig.Kind)
+	require.True(t, tooBig.TooBig)
+}

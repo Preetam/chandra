@@ -1,0 +1,334 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Preetam/chandra/internal/agent"
+	"github.com/Preetam/chandra/internal/telegram"
+	"github.com/Preetam/chandra/internal/workspace"
+	"github.com/Preetam/chandra/openrouter"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+)
+
+type mockBot struct {
+	mock.Mock
+}
+
+func newMockBot(t *testing.T) *mockBot {
+	t.Helper()
+	b := &mockBot{}
+	b.Test(t)
+	t.Cleanup(func() { b.AssertExpectations(t) })
+	return b
+}
+
+func (b *mockBot) SendMessage(chatID int64, text string) error {
+	return b.Called(chatID, text).Error(0)
+}
+func (b *mockBot) SendReply(chatID int64, text string, replyTo int) error {
+	return b.Called(chatID, text, replyTo).Error(0)
+}
+func (b *mockBot) SendChatAction(chatID int64, action string) error {
+	return b.Called(chatID, action).Error(0)
+}
+func (b *mockBot) SendPhoto(chatID int64, path string) error {
+	return b.Called(chatID, path).Error(0)
+}
+func (b *mockBot) SendDocument(chatID int64, path string) error {
+	return b.Called(chatID, path).Error(0)
+}
+func (b *mockBot) DownloadFile(ctx context.Context, fileID, dest string, maxBytes int64) error {
+	return b.Called(ctx, fileID, dest, maxBytes).Error(0)
+}
+
+type mockLLM struct {
+	mock.Mock
+	mu   sync.Mutex
+	reqs []openrouter.ChatCompletionRequest
+}
+
+func newMockLLM(t *testing.T) *mockLLM {
+	t.Helper()
+	m := &mockLLM{}
+	m.Test(t)
+	t.Cleanup(func() { m.AssertExpectations(t) })
+	return m
+}
+
+func (m *mockLLM) ChatCompletion(ctx context.Context, req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	m.reqs = append(m.reqs, *req)
+	m.mu.Unlock()
+	args := m.Called(ctx, req)
+	var resp *openrouter.ChatCompletionResponse
+	if v := args.Get(0); v != nil {
+		resp = v.(*openrouter.ChatCompletionResponse)
+	}
+	return resp, args.Error(1)
+}
+
+func (m *mockLLM) request(i int) openrouter.ChatCompletionRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reqs[i]
+}
+
+func (m *mockLLM) calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.reqs)
+}
+
+type hearingLLM struct {
+	*mockLLM
+	transcript string
+	format     string
+}
+
+func (h *hearingLLM) Transcribe(_ context.Context, _ []byte, format string) (string, error) {
+	h.format = format
+	return h.transcript, nil
+}
+
+func textResp(text string) *openrouter.ChatCompletionResponse {
+	return &openrouter.ChatCompletionResponse{
+		Choices: []openrouter.Choice{{Message: openrouter.Message{Role: "assistant", Content: text}, FinishReason: "stop"}},
+	}
+}
+
+func toolResp(id, name, args string) *openrouter.ChatCompletionResponse {
+	var tc openrouter.ToolCall
+	tc.ID = id
+	tc.Type = "function"
+	tc.Function.Name = name
+	tc.Function.Arguments = args
+	return &openrouter.ChatCompletionResponse{
+		Choices: []openrouter.Choice{{Message: openrouter.Message{Role: "assistant", ToolCalls: []openrouter.ToolCall{tc}}, FinishReason: "tool_calls"}},
+	}
+}
+
+func reqWithRole(role string) any {
+	return mock.MatchedBy(func(req *openrouter.ChatCompletionRequest) bool {
+		for _, m := range req.Messages {
+			if m.Role == role {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func reqContaining(sub string) any {
+	return mock.MatchedBy(func(req *openrouter.ChatCompletionRequest) bool {
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, sub) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func waitForSignal(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "timed out waiting for event")
+	}
+}
+
+func testApp(t *testing.T, llm agent.Completer, groupID int64) (*app, *mockBot, workspace.Layout) {
+	t.Helper()
+	layout := workspace.NewLayout(t.TempDir())
+	require.NoError(t, layout.EnsureDirs())
+	ws := workspace.New(layout)
+	reg := &agent.Registry{}
+	require.NoError(t, agent.RegisterBuiltinTools(reg, ws))
+
+	state, err := loadState(layout.State)
+	require.NoError(t, err)
+	bot := newMockBot(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	a := newApp(appConfig{
+		Bot:         bot,
+		LLM:         llm,
+		Model:       "test-model",
+		Layout:      layout,
+		Workspace:   ws,
+		Registry:    reg,
+		Allowed:     map[int64]struct{}{7: {}},
+		GroupID:     groupID,
+		PrimaryUser: 7,
+		State:       state,
+		Root:        ctx,
+	})
+	return a, bot, layout
+}
+
+func userMsgUpdate(id, user, chat int64, chatType, text string) telegram.Update {
+	return telegram.Update{
+		UpdateID: id,
+		Message: &telegram.Message{
+			MessageID: int(id),
+			Text:      text,
+			Date:      time.Now().Unix(),
+			Chat:      telegram.Chat{ID: chat, Type: chatType},
+			From:      &telegram.User{ID: user, Username: "preetam"},
+		},
+	}
+}
+
+func TestAllowlistAndGroupAuthorization(t *testing.T) {
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("Hi!"), nil).Once()
+	a, bot, _ := testApp(t, llm, -100)
+	bot.On("SendChatAction", int64(-100), "typing").Return(nil).Maybe()
+	bot.On("SendMessage", int64(99), "This bot is private.").Return(nil).Once()
+	bot.On("SendMessage", int64(-200), "This bot is private.").Return(nil).Once()
+	bot.On("SendReply", int64(-100), "Hi!", 3).Return(nil).Once()
+
+	a.acceptUpdate(userMsgUpdate(1, 8, 99, "private", "intruder"))
+	a.acceptUpdate(userMsgUpdate(2, 7, -200, "group", "wrong group"))
+	a.acceptUpdate(userMsgUpdate(3, 7, -100, "group", "hello"))
+	a.wg.Wait()
+}
+
+func TestVoiceNoteTranscribedIntoTurn(t *testing.T) {
+	llm := &hearingLLM{mockLLM: newMockLLM(t), transcript: "pick up coffee beans"}
+	llm.On("ChatCompletion", mock.Anything, reqContaining("<voice>pick up coffee beans</voice>")).Return(textResp("On it."), nil).Once()
+
+	a, bot, _ := testApp(t, llm, 0)
+	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
+	bot.On("DownloadFile", mock.Anything, "v1", mock.Anything, int64(workspace.MaxOutboundBytes)).
+		Run(func(args mock.Arguments) {
+			require.NoError(t, os.WriteFile(args.String(2), []byte("OggS"), 0o600))
+		}).Return(nil).Once()
+	bot.On("SendReply", int64(7), "On it.", 1).Return(nil).Once()
+
+	u := telegram.Update{
+		UpdateID: 1,
+		Message: &telegram.Message{
+			MessageID: 1,
+			Date:      time.Now().Unix(),
+			Chat:      telegram.Chat{ID: 7, Type: "private"},
+			From:      &telegram.User{ID: 7, Username: "preetam"},
+			Voice:     &telegram.Voice{FileID: "v1", FileSize: 4},
+		},
+	}
+	a.acceptUpdate(u)
+	a.wg.Wait()
+	require.Equal(t, "ogg", llm.format)
+}
+
+func TestHeartbeatSlotsMaxReasoningAndLivePreemption(t *testing.T) {
+	require.True(t, isHeartbeatSlot(7, 30))
+	require.True(t, isHeartbeatSlot(23, 0))
+	require.False(t, isHeartbeatSlot(23, 30))
+	require.True(t, isNightlyTidySlot(2, 30))
+	require.False(t, isNightlyTidySlot(2, 29))
+
+	started := make(chan struct{})
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, reqContaining("[Heartbeat check-in]")).
+		Run(func(args mock.Arguments) {
+			close(started)
+			<-args.Get(0).(context.Context).Done()
+		}).Return(nil, context.Canceled).Once()
+	llm.On("ChatCompletion", mock.Anything, reqContaining("live msg")).Return(textResp("Live reply."), nil).Once()
+
+	a, bot, layout := testApp(t, llm, 0)
+	require.NoError(t, workspace.EnsureFile(layout.HeartbeatMD, agent.DefaultHeartbeatMarkdown))
+	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
+	bot.On("SendReply", int64(7), "Live reply.", 1).Return(nil).Once()
+
+	morning := time.Date(2026, time.December, 4, 7, 30, 0, 0, agent.LoadTimezone())
+	a.checkScheduleAt(morning)
+	waitForSignal(t, started)
+
+	a.acceptUpdate(userMsgUpdate(1, 7, 7, "private", "live msg"))
+	a.wg.Wait()
+
+	require.Equal(t, 2, llm.calls())
+	require.Equal(t, "max", llm.request(0).Reasoning.Effort)
+	require.Equal(t, "high", llm.request(1).Reasoning.Effort)
+	require.Len(t, a.state.Threads["7"].Msgs, 2)
+}
+
+func TestDueReminderFiresOutsideHeartbeatSlotAndCleansUp(t *testing.T) {
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, reqWithRole("tool")).Return(textResp("Bring screwdriver."), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, reqContaining("Due reminder check")).
+		Return(toolResp("c1", "edit_file", `{"path":"notes/reminders.md","old_text":"- 2026-12-13 09:00 | @Alex | Screwdriver\n","new_text":""}`), nil).Once()
+
+	a, bot, layout := testApp(t, llm, 0)
+	require.NoError(t, os.WriteFile(layout.RemindersMD, []byte("# Reminders\n- 2026-12-13 09:00 | @Alex | Screwdriver\n"), 0o600))
+	bot.On("SendMessage", int64(7), "Bring screwdriver.").Return(nil).Once()
+
+	loc := agent.LoadTimezone()
+	a.checkScheduleAt(time.Date(2026, time.December, 13, 8, 59, 0, 0, loc))
+	a.wg.Wait()
+	require.Equal(t, 0, llm.calls())
+
+	a.checkScheduleAt(time.Date(2026, time.December, 13, 9, 0, 0, 0, loc))
+	a.wg.Wait()
+	require.False(t, hasDueReminder(layout.RemindersMD, time.Date(2026, time.December, 13, 9, 1, 0, 0, loc)))
+}
+
+func TestNightlyTidyAndMemoryCommand(t *testing.T) {
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, reqWithRole("tool")).Return(textResp("[[no response]]"), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, reqContaining("Nightly memory maintenance")).
+		Return(toolResp("c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: menu\n","new_text":"Done: menu\n"}`), nil).Once()
+
+	a, _, layout := testApp(t, llm, 0)
+	require.NoError(t, os.WriteFile(layout.PersonaMD, []byte("Role: CoS\n"), 0o600))
+	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: menu\n"), 0o600))
+	a.state.Threads["99"] = agent.Thread{Msgs: []agent.Message{{Role: "user", Sender: "P", Content: "private note"}}}
+
+	night := time.Date(2026, time.October, 15, 2, 30, 0, 0, agent.LoadTimezone())
+	a.checkScheduleAt(night)
+	a.wg.Wait()
+
+	require.Equal(t, "Done: menu\n", a.workspace.LoadMemory())
+	require.Equal(t, "max", llm.request(0).Reasoning.Effort)
+	bak, err := os.ReadFile(filepath.Join(layout.MemoryBackups, "MEMORY-2026-10-15.md"))
+	require.NoError(t, err)
+	require.Equal(t, "Open: menu\n", string(bak))
+}
+
+func TestDigestThreadsExcludesUnansweredHeartbeats(t *testing.T) {
+	loc := agent.LoadTimezone()
+	hb1 := agent.HeartbeatMarker(time.Date(2026, time.December, 1, 7, 30, 0, 0, loc))
+	hb2 := agent.HeartbeatMarker(time.Date(2026, time.December, 3, 7, 30, 0, 0, loc))
+
+	got := digestThreads(map[string]agent.Thread{
+		"-100": {Msgs: []agent.Message{
+			{Role: "user", Sender: "system", Content: hb1},
+			{Role: "assistant", Content: "Call Omni"},
+			{Role: "user", Sender: "Preetam", SenderID: 1, Content: "skipped"},
+			{Role: "user", Sender: "system", Content: hb2},
+			{Role: "assistant", Content: "Unanswered nag"},
+		}},
+		"-200": {Msgs: []agent.Message{
+			{Role: "user", Sender: "system", Content: hb2},
+			{Role: "assistant", Content: "Monologue"},
+		}},
+	})
+	require.Contains(t, got, "Call Omni")
+	require.Contains(t, got, "skipped")
+	require.NotContains(t, got, "Unanswered nag")
+	require.NotContains(t, got, "Chat -200")
+}

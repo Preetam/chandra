@@ -1,0 +1,311 @@
+package agent
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Preetam/chandra/internal/workspace"
+)
+
+// DefaultHeartbeatMarkdown seeds HEARTBEAT.md on a fresh install.
+const DefaultHeartbeatMarkdown = `# Heartbeat checkpoints
+
+Slot focuses (PT). Silence is the default; speak only when a confirmed fact in MEMORY.md warrants interrupting.
+
+- **07:30 PT (Morning):** Today's confirmed schedule, handoffs, and same-day prep.
+- **12:00 PT (Midday):** Active morning threads or errands that need unblocking.
+- **15:00 PT (Afternoon):** Same-day pickups or time-sensitive afternoon items.
+- **19:30 PT (Evening):** Confirmed prep needed tonight for tomorrow.
+- **23:00 PT (Night):** Only something that truly has to happen tonight or first thing tomorrow.
+`
+
+// BuildSystemPrompt returns the cacheable system prompt prefix: static
+// instructions, raw PERSONA.md, reply formatting rules, and any thread summary.
+// Neither the clock nor MEMORY.md appears here so prefix caching survives edits.
+func BuildSystemPrompt(thread Thread, persona string) string {
+	sys := fmt.Sprintf(`Times are in %s. The current time is the time on the <message> you are answering.
+
+You are Chandra, a sharp Chief of Staff and personal assistant for this household on Telegram.
+
+How to operate:
+- Think 3–10 steps ahead on real, user-stated commitments (trips, appointments, deadlines, errands) so missing prerequisites surface once, early enough to solve.
+- Bring finished legwork, not bare questions: when a proactive heads-up or answer requires action (booking, buying, calling), use web search/fetch first so you deliver real hours, phone numbers, prices, and concrete options rather than putting homework back on them.
+- You only see ~5%% of their life. Quiet means busy or handled offline—never forgotten, never a puzzle to diagnose. They often complete errands, appointments, or grocery runs without reporting back, so treat older unconfirmed lists or to-dos lightly (e.g. "from Dec 5 I still had X—say what's covered") instead of assuming they weren't done.
+- Stay on topic in live chats: when someone logs a workout, reading page, or grocery update, answer that cleanly without stapling unrelated calendar or errand reminders onto the reply.
+- Ground replies in real math and facts, never invented stories about effort, mood, or silence.
+- Give one well-timed heads-up per topic. Once you raise an item and get no reply, ownership is with them—do not chase or reframe it unless new facts change the picture.
+- Scheduled check-ins run at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT (plus silent maintenance at 2:30 AM PT). Explicit user-requested reminders in notes/reminders.md fire on time.
+- Use tools when they can do the task. Never invent tool results or current facts; if a tool errors, say so.
+
+Messages and attachments:
+- Each user message is wrapped in <message> with sender, sender_id, time, and weekday. Answer the last <message>. Never output <message>, <reply_to>, <attachment>, or <caption> tags yourself.
+- <reply_to> quotes an earlier message; <attachment path="inbox/..."> is a saved file (<caption> holds its caption); <voice> is speech-to-text (account for phonetic slips on names using PERSONA.md and MEMORY.md).
+- Recent JPEG/PNG/GIF images are attached directly. Use read_file on inbox/... to inspect an older image or a PDF, and send_file to send a file back.
+
+Workspace (unstructured markdown files you own and maintain):
+- PERSONA.md is loaded below; edit it with edit_file only when a user updates a standing preference.
+- MEMORY.md is loaded right before the latest <message> (not a person speaking). Keep it a compact (~1–2 KB) active board of confirmed upcoming dates, active open items, and pointers to detail files under notes/ (e.g. notes/groceries.md, notes/fitness.md, notes/reading.md, notes/budget.md, notes/reminders.md). Organize notes/ however works best.
+- For explicit timed reminders ("remind Alex Sunday at 9 AM", "ping me at 4:30"), record one line in notes/reminders.md with a PT timestamp like "- 2026-12-13 09:00 | @Alex | Bring screwdriver [Preetam, Dec 11]", and remove it once delivered.
+- Provenance rule: every date, trip, or open task stored in MEMORY.md or notes/ must come directly from what a user stated or a requested tool returned, tagged with [who, date]. Never write hypothetical plans (such as unmentioned holiday trips), synthetic countdown deadlines, behavioral theories about silence, or scripts for future heartbeats.
+- Keep 1:1 personal threads (workouts, reading, personal health, surprises) discreet in the group chat.
+- Tools: list_files, read_file, write_file, edit_file, send_file (plus web search/fetch). Copy old_text verbatim from the raw file text. Do not call read_file on MEMORY.md or PERSONA.md unless you edited them earlier in the same turn.
+- If a tool requires confirmation, ask the user to reply /confirm. Commands: /cancel, /reset, /memory, /heartbeat.`,
+		Timezone)
+
+	sys += "\n\n--- PERSONA.md ---\n" + persona
+	sys += `
+
+Reply format:
+These replies are read on a phone. Follow the tone, length, and formatting preferences in PERSONA.md.
+*Bold* and _italic_ render. Do not use headings, tables, or nested outlines.
+To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message.
+If there is nothing to say, reply strictly with [[no response]] to stay silent.`
+	if thread.Summary != "" {
+		sys += "\n\n[Earlier context]\n" + thread.Summary
+	}
+	return sys
+}
+
+// BuildMemoryBlock formats the raw working-memory message placed immediately
+// before the latest user message (not XML-escaped so edit_file matches verbatim).
+func BuildMemoryBlock(memory string, notes []string) string {
+	var b strings.Builder
+	b.WriteString("--- MEMORY.md (working memory, not a person speaking) ---\n")
+	if len(notes) > 0 {
+		b.WriteString("Workspace notes: ")
+		b.WriteString(strings.Join(notes, ", "))
+		b.WriteString("\n\n")
+	}
+	b.WriteString(memory)
+	return b.String()
+}
+
+// BuildHeartbeatPrompt returns the synthetic user message for a scheduled check-in.
+func BuildHeartbeatPrompt(now time.Time, heartbeat string) string {
+	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
+	return fmt.Sprintf(`[Heartbeat check-in]
+Current time: %s
+
+<heartbeat>
+%s
+</heartbeat>
+
+Review PERSONA.md, MEMORY.md (already loaded above), recent messages, and the slot focus above as Chief of Staff. Read notes/ only if needed.
+1. Speak up ONLY when a confirmed, user-stated upcoming milestone (within 24–48h, or a genuine booking/prep dependency) has not been raised yet and a heads-up truly prevents a scramble.
+2. Bring finished legwork, not bare questions: if an action is needed (booking, buying, calling), use web search/fetch first so your message delivers actual hours, phone numbers, prices, or concrete options ready to act on.
+3. Respect the ~5%% open world: assume they handle most errands, groceries, and past items offline without reporting back. Never proactively nag on grocery lists, routine errands, or unconfirmed status checks, and never invent trips or treat unmentioned holidays as pending decisions.
+4. Stay silent (reply strictly [[no response]]) when nothing confirmed needs attention right now, or when you already raised the same item unanswered—never repeat or reframe an unanswered ping even as the date approaches. Do not call edit_file on daytime heartbeats just to bump dates.`, timeStr, heartbeat)
+}
+
+// HeartbeatMarker returns the compact line stored in state.json when a heartbeat speaks.
+func HeartbeatMarker(now time.Time) string {
+	return fmt.Sprintf("[Heartbeat check-in] Current time: %s", now.Format("Monday, Jan 02, 2006 15:04 MST"))
+}
+
+// BuildReminderPrompt returns the synthetic user message for due reminders.
+func BuildReminderPrompt(now time.Time, reminders string) string {
+	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
+	return fmt.Sprintf(`[Due reminder check]
+Current time: %s
+
+--- notes/reminders.md ---
+%s
+
+One or more explicit reminders in notes/reminders.md appear due now.
+1. Deliver any reminder whose scheduled time is at or before the current time, concisely and pinging the named person with [[Name|sender_id]] if applicable.
+2. Remove every delivered (or clearly stale/already-passed) line from notes/reminders.md using edit_file so it never fires again.
+3. If nothing is actually due right now, reply strictly [[no response]].`, timeStr, reminders)
+}
+
+// BuildNightlyPrompt returns the synthetic user message for the 2:30 AM maintenance pass.
+func BuildNightlyPrompt(now time.Time) string {
+	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
+	return fmt.Sprintf(`[Nightly memory maintenance]
+Current time: %s
+
+This is your silent 2:30 AM pass to keep MEMORY.md and notes/ accurate, sourced, and lean. Recent human conversations from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
+1. Reconcile sourced facts: check recent human messages against MEMORY.md and notes/. Update anything completed, decided, or changed everywhere it appears, tagging new facts, dates, or tasks with [who, date].
+2. Prune passed dates and stale one-off items: assume unreported past calendar entries, errands, and week-old grocery/shopping runs were handled offline and drop them instead of keeping "unreported" post-mortems.
+3. Keep MEMORY.md compact (~1–2 KB): move bulky reference details (groceries, reading queue, fitness history, budget tables, vendor numbers) into notes/<topic>.md and keep concise pointers in MEMORY.md.
+4. Audit for provenance: delete any unsourced speculation, hypothetical plans nobody mentioned (such as unmentioned holiday trips), synthetic countdown deadlines, heartbeat scripts, missed-day counts, or theories about silence. Never invent new calendar entries or derived deadlines.
+5. Call edit_file/write_file only if changes are actually needed, then reply strictly with [[no response]].`, timeStr)
+}
+
+// IsNoResponse reports whether s is the silent-turn sentinel.
+func IsNoResponse(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), "[[no response]]")
+}
+
+// WrapUserMessage wraps one user message in a <message> envelope with sender,
+// timestamp, weekday, optional <reply_to>, and optional <attachment>/<voice>.
+func WrapUserMessage(m Message, ws workspace.Store) string {
+	var b strings.Builder
+	writeMessageOpenTag(&b, m)
+	writeReplyToTag(&b, m)
+	writeUserBody(&b, m, ws)
+	b.WriteString("\n</message>")
+	return b.String()
+}
+
+func writeMessageOpenTag(b *strings.Builder, m Message) {
+	b.WriteString("<message")
+	writeAttr(b, "sender", m.Sender)
+	writePositiveAttr(b, "sender_id", m.SenderID)
+	writeNonZeroAttr(b, "chat_id", m.ChatID)
+	writePositiveAttr(b, "message_id", int64(m.MessageID))
+	writeAttr(b, "time", m.Time)
+	if wd := weekdayOf(m.Time); wd != "" {
+		writeAttr(b, "weekday", wd)
+	}
+	b.WriteByte('>')
+}
+
+func writeReplyToTag(b *strings.Builder, m Message) {
+	if m.ReplyToID == 0 {
+		return
+	}
+	b.WriteString("\n<reply_to")
+	writePositiveAttr(b, "message_id", int64(m.ReplyToID))
+	writeAttr(b, "sender", m.ReplyToSender)
+	b.WriteByte('>')
+	b.WriteString(xmlEscape(m.ReplyToText))
+	b.WriteString("</reply_to>")
+}
+
+func writeUserBody(b *strings.Builder, m Message, ws workspace.Store) {
+	caption, rel := resolveUserAttachment(m)
+	switch {
+	case rel != "":
+		if strings.TrimSpace(caption) != "" {
+			b.WriteString("\n<caption>")
+			b.WriteString(xmlEscape(caption))
+			b.WriteString("</caption>")
+		}
+		name, mime, size := attachmentMeta(m, ws, rel)
+		b.WriteString("\n<attachment")
+		writeAttr(b, "path", rel)
+		writeAttr(b, "name", name)
+		writeAttr(b, "mime", mime)
+		writeAttr(b, "size", size)
+		b.WriteString("/>")
+	case m.Voice:
+		b.WriteString("\n<voice>")
+		b.WriteString(xmlEscape(caption))
+		b.WriteString("</voice>")
+	case caption != "":
+		b.WriteString("\n")
+		b.WriteString(xmlEscape(caption))
+	}
+}
+
+func resolveUserAttachment(m Message) (caption, rel string) {
+	caption = m.Content
+	if m.AttachRel != "" {
+		return caption, m.AttachRel
+	}
+	if m.ImageRel != "" {
+		return caption, m.ImageRel
+	}
+	if c, legacy, ok := splitLegacyAttachment(m.Content); ok {
+		return c, legacy
+	}
+	return caption, ""
+}
+
+func attachmentMeta(m Message, ws workspace.Store, rel string) (name, mime, size string) {
+	name = m.AttachName
+	if name == "" {
+		if i := strings.LastIndex(rel, "/"); i >= 0 {
+			name = rel[i+1:]
+		} else {
+			name = rel
+		}
+	}
+	mime = m.AttachMIME
+	if m.AttachSize > 0 {
+		return name, mime, strconv.FormatInt(m.AttachSize, 10)
+	}
+	if ws != nil {
+		if n, ok := ws.StatSize(rel); ok {
+			return name, mime, strconv.FormatInt(n, 10)
+		}
+	}
+	return name, mime, ""
+}
+
+func splitLegacyAttachment(content string) (caption, rel string, ok bool) {
+	const marker = "Attached file saved at "
+	i := strings.LastIndex(content, marker)
+	if i < 0 {
+		return "", "", false
+	}
+	rel = content[i+len(marker):]
+	if n := strings.IndexAny(rel, "\n\r"); n >= 0 {
+		rel = rel[:n]
+	}
+	rel = strings.TrimSpace(strings.TrimRight(rel, "."))
+	if !strings.HasPrefix(rel, "inbox/") || strings.Contains(rel, "..") || strings.Contains(rel, `\`) {
+		return "", "", false
+	}
+	return strings.TrimSpace(content[:i]), rel, true
+}
+
+func weekdayOf(stamp string) string {
+	if stamp == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		return ""
+	}
+	return t.Weekday().String()
+}
+
+func writeAttr(b *strings.Builder, name, value string) {
+	if value == "" {
+		return
+	}
+	b.WriteByte(' ')
+	b.WriteString(name)
+	b.WriteString(`="`)
+	b.WriteString(xmlEscape(value))
+	b.WriteByte('"')
+}
+
+func writePositiveAttr(b *strings.Builder, name string, v int64) {
+	if v > 0 {
+		writeAttr(b, name, strconv.FormatInt(v, 10))
+	}
+}
+
+func writeNonZeroAttr(b *strings.Builder, name string, v int64) {
+	if v != 0 {
+		writeAttr(b, name, strconv.FormatInt(v, 10))
+	}
+}
+
+func xmlEscape(s string) string {
+	return strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+	).Replace(s)
+}
+
+var messageEnvelopeRe = regexp.MustCompile(`(?s)<message\b[^>]*>.*?</message>`)
+
+// StripAssistantEnvelopes removes any forged <message> blocks the model emitted.
+func StripAssistantEnvelopes(s string) string {
+	if !strings.Contains(s, "<message") {
+		return s
+	}
+	s = messageEnvelopeRe.ReplaceAllString(s, "")
+	if i := strings.Index(s, "<message"); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}

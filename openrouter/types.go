@@ -140,26 +140,39 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 	case '"':
 		return json.Unmarshal(wire.Content, &m.Content)
 	case '[':
-		var parts []contentPart
-		if err := json.Unmarshal(wire.Content, &parts); err != nil {
-			return err
-		}
-		var texts []string
-		for _, p := range parts {
-			if p.Type == "text" && p.Text != "" {
-				texts = append(texts, p.Text)
-			}
-			if p.Type == "image_url" && p.ImageURL != nil && p.ImageURL.URL != "" {
-				m.Images = append(m.Images, ImageInput{URL: p.ImageURL.URL})
-			}
-			if p.Type == "file" && p.File != nil && p.File.FileData != "" {
-				m.Files = append(m.Files, FileInput{Filename: p.File.Filename, DataURL: p.File.FileData})
-			}
-		}
-		m.Content = strings.Join(texts, "\n")
-		return nil
+		return m.unmarshalContentParts(wire.Content)
 	default:
 		return fmt.Errorf("openrouter: unsupported message content")
+	}
+}
+
+func (m *Message) unmarshalContentParts(raw json.RawMessage) error {
+	var parts []contentPart
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return err
+	}
+	var texts []string
+	for _, p := range parts {
+		m.appendContentPart(p, &texts)
+	}
+	m.Content = strings.Join(texts, "\n")
+	return nil
+}
+
+func (m *Message) appendContentPart(p contentPart, texts *[]string) {
+	switch p.Type {
+	case "text":
+		if p.Text != "" {
+			*texts = append(*texts, p.Text)
+		}
+	case "image_url":
+		if p.ImageURL != nil && p.ImageURL.URL != "" {
+			m.Images = append(m.Images, ImageInput{URL: p.ImageURL.URL})
+		}
+	case "file":
+		if p.File != nil && p.File.FileData != "" {
+			m.Files = append(m.Files, FileInput{Filename: p.File.Filename, DataURL: p.File.FileData})
+		}
 	}
 }
 

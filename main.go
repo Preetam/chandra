@@ -1,9 +1,10 @@
-// Command chandra runs a personal Telegram assistant backed by OpenRouter and
-// an unstructured, agent-maintained markdown workspace on disk.
+// Command chandra runs a personal Telegram Chief of Staff assistant backed by
+// OpenRouter and an unstructured, agent-maintained markdown workspace on disk.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,114 +12,125 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Preetam/chandra/internal/agent"
+	"github.com/Preetam/chandra/internal/telegram"
+	"github.com/Preetam/chandra/internal/workspace"
 	"github.com/Preetam/chandra/openrouter"
 )
 
-func main() {
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	})))
+type envConfig struct {
+	BotToken    string
+	APIKey      string
+	Model       string
+	Allowed     map[int64]struct{}
+	PrimaryUser int64
+	GroupID     int64
+}
 
-	botToken := os.Getenv("TELEGRAM_BOT_TOKEN")
-	apiKey := os.Getenv("OPENROUTER_API_KEY")
-	if botToken == "" {
-		fmt.Fprintf(os.Stderr, "TELEGRAM_BOT_TOKEN is required\n")
-		os.Exit(1)
+func loadEnvConfig() (envConfig, error) {
+	cfg := envConfig{
+		BotToken: os.Getenv("TELEGRAM_BOT_TOKEN"),
+		APIKey:   os.Getenv("OPENROUTER_API_KEY"),
+		Model:    os.Getenv("OPENROUTER_MODEL"),
 	}
-	if apiKey == "" {
-		fmt.Fprintf(os.Stderr, "OPENROUTER_API_KEY is required\n")
-		os.Exit(1)
+	if cfg.BotToken == "" {
+		return envConfig{}, errors.New("TELEGRAM_BOT_TOKEN is required")
 	}
-
-	model := os.Getenv("OPENROUTER_MODEL")
-	if model == "" {
-		model = defaultOpenRouterModel
+	if cfg.APIKey == "" {
+		return envConfig{}, errors.New("OPENROUTER_API_KEY is required")
+	}
+	if cfg.Model == "" {
+		cfg.Model = agent.DefaultModel
 	}
 	allowedRaw := os.Getenv("TELEGRAM_USER_ID")
-	allowed, err := parseUserIDs(allowedRaw)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "TELEGRAM_USER_ID: %v\n", err)
-		os.Exit(1)
+	var err error
+	if cfg.Allowed, err = parseUserIDs(allowedRaw); err != nil {
+		return envConfig{}, fmt.Errorf("TELEGRAM_USER_ID: %w", err)
 	}
-	groupID, err := parseGroupID(os.Getenv("TELEGRAM_GROUP_ID"))
+	cfg.PrimaryUser = firstUserID(allowedRaw)
+	if cfg.GroupID, err = parseGroupID(os.Getenv("TELEGRAM_GROUP_ID")); err != nil {
+		return envConfig{}, fmt.Errorf("TELEGRAM_GROUP_ID: %w", err)
+	}
+	return cfg, nil
+}
+
+func run() error {
+	cfg, err := loadEnvConfig()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "TELEGRAM_GROUP_ID: %v\n", err)
-		os.Exit(1)
+		return err
+	}
+	layout := workspace.DefaultLayout()
+	ws := workspace.New(layout)
+	if err := initWorkspace(layout, ws); err != nil {
+		return err
+	}
+	state, err := loadState(layout.State)
+	if err != nil {
+		return fmt.Errorf("load state: %w", err)
 	}
 
-	bot := &TelegramBot{Token: botToken}
+	reg := &agent.Registry{}
+	if err := agent.RegisterBuiltinTools(reg, ws); err != nil {
+		return fmt.Errorf("register tools: %w", err)
+	}
+
+	bot := &telegram.Bot{Token: cfg.BotToken}
 	llm := &openrouter.Client{
-		APIKey:     apiKey,
+		APIKey:     cfg.APIKey,
 		AppTitle:   "Chandra",
 		AppReferer: "https://github.com/Preetam/chandra",
 	}
 
-	layout := DefaultDataLayout()
-	workspace := NewWorkspace(layout.Root)
-	registry := &Registry{}
-	if err := registerBuiltinTools(registry, layout, workspace); err != nil {
-		fmt.Fprintf(os.Stderr, "register tools: %v\n", err)
-		os.Exit(1)
-	}
-	if err := layout.EnsureDirs(); err != nil {
-		fmt.Fprintf(os.Stderr, "create data dirs: %v\n", err)
-		os.Exit(1)
-	}
-	if err := workspace.EnsureDefaults(); err != nil {
-		fmt.Fprintf(os.Stderr, "ensure workspace defaults: %v\n", err)
-		os.Exit(1)
-	}
-	if err := ensureHeartbeatMarkdown(layout.HeartbeatMD); err != nil {
-		fmt.Fprintf(os.Stderr, "ensure HEARTBEAT.md: %v\n", err)
-		os.Exit(1)
-	}
-
-	state, err := layout.LoadState()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "load state: %v\n", err)
-		os.Exit(1)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	primaryUser := firstUserID(allowedRaw)
 	a := newApp(appConfig{
 		Bot:         bot,
 		LLM:         llm,
-		Model:       model,
+		Model:       cfg.Model,
 		Layout:      layout,
-		Workspace:   workspace,
-		Registry:    registry,
-		Allowed:     allowed,
-		GroupID:     groupID,
-		PrimaryUser: primaryUser,
+		Workspace:   ws,
+		Registry:    reg,
+		Allowed:     cfg.Allowed,
+		GroupID:     cfg.GroupID,
+		PrimaryUser: cfg.PrimaryUser,
 		State:       state,
 		Root:        ctx,
 	})
-	go a.runHeartbeatLoop(ctx)
+	go a.runScheduleLoop(ctx)
 	go a.runBackupLoop(ctx)
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sig
-		cancel()
-	}()
-
 	slog.Info("bot running")
+	pollUpdates(ctx, bot, a)
+	a.waitShutdown()
+	fmt.Println("Stopped.")
+	return nil
+}
 
-loop:
+func initWorkspace(layout workspace.Layout, ws *workspace.FS) error {
+	if err := layout.EnsureDirs(); err != nil {
+		return fmt.Errorf("create data dirs: %w", err)
+	}
+	if err := ws.EnsureDefaults(); err != nil {
+		return fmt.Errorf("ensure workspace defaults: %w", err)
+	}
+	if err := workspace.EnsureFile(layout.HeartbeatMD, agent.DefaultHeartbeatMarkdown); err != nil {
+		return fmt.Errorf("ensure HEARTBEAT.md: %w", err)
+	}
+	return nil
+}
+
+func pollUpdates(ctx context.Context, bot *telegram.Bot, a *app) {
 	for {
 		updates, err := bot.GetUpdates(ctx, a.offset())
 		if ctx.Err() != nil {
-			break
+			return
 		}
 		if err != nil {
 			slog.Error("get updates", "err", err.Error())
 			select {
 			case <-ctx.Done():
-				break loop
+				return
 			case <-time.After(2 * time.Second):
 			}
 			continue
@@ -127,6 +139,12 @@ loop:
 			a.acceptUpdate(u)
 		}
 	}
-	a.waitShutdown()
-	fmt.Println("Stopped.")
+}
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 }

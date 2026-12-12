@@ -41,31 +41,14 @@ type Client struct {
 // It retries on HTTP 429 and on JSON error bodies with code 429 (free-tier upstream
 // rate limits), with exponential backoff up to maxBackoffSeconds.
 func (c *Client) ChatCompletion(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletionResponse, error) {
-	if c.APIKey == "" {
-		return nil, fmt.Errorf("openrouter: APIKey is required")
+	if err := c.validateChatReq(req); err != nil {
+		return nil, err
 	}
-	if req == nil || req.Model == "" {
-		return nil, fmt.Errorf("openrouter: Model is required")
-	}
-	if len(req.Messages) == 0 {
-		return nil, fmt.Errorf("openrouter: at least one message is required")
-	}
-
 	var lastErr error
-	for attempt := 0; attempt < maxRateLimitRetries; attempt++ {
-		if attempt > 0 {
-			sec := 1 << uint(attempt-1)
-			if sec > maxBackoffSeconds {
-				sec = maxBackoffSeconds
-			}
-			d := time.Duration(sec) * time.Second
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(d):
-			}
+	for attempt := range maxRateLimitRetries {
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return nil, err
 		}
-
 		out, rateLimited, err := c.chatCompletionOnce(ctx, req)
 		if err == nil {
 			return out, nil
@@ -78,31 +61,46 @@ func (c *Client) ChatCompletion(ctx context.Context, req *ChatCompletionRequest)
 	return nil, lastErr
 }
 
-func (c *Client) chatCompletionOnce(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletionResponse, bool, error) {
+func (c *Client) validateChatReq(req *ChatCompletionRequest) error {
+	if c.APIKey == "" {
+		return fmt.Errorf("openrouter: APIKey is required")
+	}
+	if req == nil || req.Model == "" {
+		return fmt.Errorf("openrouter: Model is required")
+	}
+	if len(req.Messages) == 0 {
+		return fmt.Errorf("openrouter: at least one message is required")
+	}
+	return nil
+}
+
+func sleepBackoff(ctx context.Context, attempt int) error {
+	if attempt == 0 {
+		return nil
+	}
+	sec := min(1<<uint(attempt-1), maxBackoffSeconds)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Duration(sec) * time.Second):
+		return nil
+	}
+}
+
+func (c *Client) postJSON(ctx context.Context, path string, payload any) (int, []byte, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0, nil, fmt.Errorf("openrouter: encode request: %w", err)
+	}
 	base := c.BaseURL
 	if base == "" {
 		base = DefaultBaseURL
 	}
-	base = strings.TrimSuffix(base, "/")
-
-	body, err := json.Marshal(req)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(base, "/")+path, bytes.NewReader(body))
 	if err != nil {
-		return nil, false, fmt.Errorf("openrouter: encode request: %w", err)
+		return 0, nil, err
 	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return nil, false, err
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-	if c.AppReferer != "" {
-		httpReq.Header.Set("HTTP-Referer", c.AppReferer)
-	}
-	if c.AppTitle != "" {
-		httpReq.Header.Set("X-Title", c.AppTitle)
-		httpReq.Header.Set("X-OpenRouter-Title", c.AppTitle)
-	}
+	c.setHeaders(httpReq)
 
 	client := c.HTTPClient
 	if client == nil {
@@ -110,27 +108,41 @@ func (c *Client) chatCompletionOnce(ctx context.Context, req *ChatCompletionRequ
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, false, err
+		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, err
+}
+
+func (c *Client) setHeaders(req *http.Request) {
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	if c.AppReferer != "" {
+		req.Header.Set("HTTP-Referer", c.AppReferer)
+	}
+	if c.AppTitle != "" {
+		req.Header.Set("X-Title", c.AppTitle)
+		req.Header.Set("X-OpenRouter-Title", c.AppTitle)
+	}
+}
+
+func (c *Client) chatCompletionOnce(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletionResponse, bool, error) {
+	status, raw, err := c.postJSON(ctx, "/chat/completions", req)
 	if err != nil {
 		return nil, false, err
 	}
-
 	var out ChatCompletionResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, false, fmt.Errorf("openrouter: decode response: %w (body: %s)", err, truncateBody(raw))
 	}
-
-	rateLimited := isRateLimitHTTP(resp.StatusCode, out.Error)
-
+	rateLimited := isRateLimitHTTP(status, out.Error)
 	if out.Error != nil {
 		return &out, rateLimited, fmt.Errorf("%s", formatAPIError(out.Error))
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &out, rateLimited, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateBody(raw))
+	if status < 200 || status >= 300 {
+		return &out, rateLimited, fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
 	}
 	if len(out.Choices) == 0 {
 		return &out, false, fmt.Errorf("empty choices (body: %s)", truncateBody(raw))
@@ -159,6 +171,25 @@ type transcriptionResponse struct {
 // Transcribe sends audio to OpenRouter's speech-to-text endpoint.
 // format is a file type such as ogg. Language is left unset so the model can detect it.
 func (c *Client) Transcribe(ctx context.Context, audio []byte, format string) (string, error) {
+	format, err := c.validateTranscribeReq(audio, format)
+	if err != nil {
+		return "", err
+	}
+	payload := transcriptionRequest{
+		Model: WhisperTurbo,
+		InputAudio: inputAudioIn{
+			Data:   base64.StdEncoding.EncodeToString(audio),
+			Format: format,
+		},
+	}
+	status, raw, err := c.postJSON(ctx, "/audio/transcriptions", payload)
+	if err != nil {
+		return "", err
+	}
+	return decodeTranscription(status, raw)
+}
+
+func (c *Client) validateTranscribeReq(audio []byte, format string) (string, error) {
 	if c.APIKey == "" {
 		return "", fmt.Errorf("openrouter: APIKey is required")
 	}
@@ -169,52 +200,10 @@ func (c *Client) Transcribe(ctx context.Context, audio []byte, format string) (s
 	if format == "" {
 		return "", fmt.Errorf("openrouter: audio format is required")
 	}
+	return format, nil
+}
 
-	base := c.BaseURL
-	if base == "" {
-		base = DefaultBaseURL
-	}
-	base = strings.TrimSuffix(base, "/")
-
-	body, err := json.Marshal(transcriptionRequest{
-		Model: WhisperTurbo,
-		InputAudio: inputAudioIn{
-			Data:   base64.StdEncoding.EncodeToString(audio),
-			Format: format,
-		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("openrouter: encode transcription: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/audio/transcriptions", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-	if c.AppReferer != "" {
-		httpReq.Header.Set("HTTP-Referer", c.AppReferer)
-	}
-	if c.AppTitle != "" {
-		httpReq.Header.Set("X-Title", c.AppTitle)
-		httpReq.Header.Set("X-OpenRouter-Title", c.AppTitle)
-	}
-
-	client := c.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
+func decodeTranscription(status int, raw []byte) (string, error) {
 	var out transcriptionResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return "", fmt.Errorf("openrouter: decode transcription: %w (body: %s)", err, truncateBody(raw))
@@ -222,8 +211,8 @@ func (c *Client) Transcribe(ctx context.Context, audio []byte, format string) (s
 	if out.Error != nil {
 		return "", fmt.Errorf("%s", formatAPIError(out.Error))
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateBody(raw))
+	if status < 200 || status >= 300 {
+		return "", fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
 	}
 	text := strings.TrimSpace(out.Text)
 	if text == "" {

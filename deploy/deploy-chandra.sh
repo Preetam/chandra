@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build linux/amd64 binary and install on sites VM. Run from repo root.
+# Build linux/amd64 binary and install on a Linux host over SSH. Run from repo root.
 set -euo pipefail
 
-HOST="${CHANDRA_DEPLOY_HOST:-user@example.com}"
+HOST="${CHANDRA_DEPLOY_HOST:?set CHANDRA_DEPLOY_HOST=user@host}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "Building chandra for linux/amd64..."

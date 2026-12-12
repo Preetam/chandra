@@ -32,15 +32,21 @@ jobs:
       - name: Install on the server
         env:
           SSH_PRIVATE_KEY: ${{ secrets.CHANDRA_DEPLOY_KEY }}
+          SSH_DEPLOY_HOST: ${{ secrets.CHANDRA_DEPLOY_HOST }}
+          SSH_KNOWN_HOSTS: ${{ secrets.CHANDRA_KNOWN_HOSTS }}
         run: |
-          test -n "$SSH_PRIVATE_KEY"
+          if [ -z "$SSH_PRIVATE_KEY" ] || [ -z "$SSH_DEPLOY_HOST" ] || [ -z "$SSH_KNOWN_HOSTS" ]; then
+            echo "Deploy secrets not configured; skipping deploy."
+            exit 0
+          fi
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/chandra_deploy
           chmod 600 ~/.ssh/chandra_deploy
-          install -m 644 deploy/known_hosts ~/.ssh/known_hosts
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
           cp deploy/chandra.service chandra.service
           tar -czf - chandra chandra.service | ssh \
             -i ~/.ssh/chandra_deploy \
             -o IdentitiesOnly=yes \
             -o UserKnownHostsFile=~/.ssh/known_hosts \
-            user@example.com
+            "$SSH_DEPLOY_HOST"

@@ -257,7 +257,7 @@ func (b *Bot) postJSON(method string, body map[string]any) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, b.methodURL(method), bytes.NewReader(j))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, b.methodURL(method), bytes.NewReader(j))
 	if err != nil {
 		return b.redactErr(method, err)
 	}
@@ -276,7 +276,7 @@ func (b *Bot) sendMultipart(method, field string, chatID int64, path string) err
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}
-	req, err := http.NewRequest(http.MethodPost, b.methodURL(method), body)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, b.methodURL(method), body)
 	if err != nil {
 		return b.redactErr(method, err)
 	}

@@ -18,12 +18,47 @@ func EstimateTokens(t Thread) int {
 	return n / bytesPerToken
 }
 
+// TrimToTokenLimit drops the oldest messages until msgs fits within maxTokens
+// (estimated at 4 bytes/token), advancing to a user message boundary so tool
+// calls are never orphaned.
+func TrimToTokenLimit(msgs []Message, maxTokens int) []Message {
+	if maxTokens <= 0 || len(msgs) <= 1 {
+		return msgs
+	}
+	total := 0
+	for _, m := range msgs {
+		total += estimateMsgBytes(m)
+	}
+	maxBytes := maxTokens * bytesPerToken
+	if total <= maxBytes {
+		return msgs
+	}
+	cut := findTokenTrimIndex(msgs, total-maxBytes)
+	if cut <= 0 || cut >= len(msgs) {
+		return msgs
+	}
+	return msgs[cut:]
+}
+
+func findTokenTrimIndex(msgs []Message, needDrop int) int {
+	dropped := 0
+	cut := 0
+	for i := 0; i < len(msgs)-1 && dropped < needDrop; i++ {
+		dropped += estimateMsgBytes(msgs[i])
+		cut = i + 1
+	}
+	for cut < len(msgs)-1 && msgs[cut].Role != RoleUser {
+		cut++
+	}
+	return cut
+}
+
 func estimateMsgBytes(m Message) int {
 	n := len(m.Role) + len(m.Content) + 16
 	for _, tc := range m.ToolCalls {
 		n += len(tc.ID) + len(tc.Type) + len(tc.Function.Name) + len(tc.Function.Arguments) + 32
 	}
-	if m.Role == "tool" {
+	if m.Role == RoleTool {
 		n += len(m.ToolCallID)
 	}
 	return n
@@ -43,14 +78,14 @@ func TruncateToolResult(s string) string {
 // thread summarization and the nightly maintenance digest.
 func MsgToTranscriptLine(m Message) string {
 	switch m.Role {
-	case "tool":
+	case RoleTool:
 		return fmt.Sprintf("tool (%s): %s", m.ToolCallID, m.Content)
-	case "assistant":
+	case RoleAssistant:
 		return formatAssistantLine(m)
-	case "user":
+	case RoleUser:
 		who := m.Sender
 		if who == "" {
-			who = "user"
+			who = RoleUser
 		}
 		return who + ": " + m.Content
 	default:
@@ -104,7 +139,7 @@ func CompressToolRounds(ctx context.Context, client Completer, model string, thr
 func replaceToolBlock(thread *Thread, start, finalIdx int, summary string) {
 	next := make([]Message, 0, len(thread.Msgs)-finalIdx+start+2)
 	next = append(next, thread.Msgs[:start]...)
-	next = append(next, Message{Role: "assistant", Content: summary})
+	next = append(next, Message{Role: RoleAssistant, Content: summary})
 	next = append(next, thread.Msgs[finalIdx:]...)
 	thread.Msgs = next
 }
@@ -133,7 +168,7 @@ func SummarizeThread(ctx context.Context, client Completer, model string, thread
 func findSummarySplit(msgs []Message, targetTokens int) int {
 	running := 0
 	for i, m := range msgs {
-		if m.Role == "user" && running > targetTokens {
+		if m.Role == RoleUser && running > targetTokens {
 			return i
 		}
 		running += estimateMsgBytes(m) / bytesPerToken
@@ -150,8 +185,8 @@ func summarizeSegment(ctx context.Context, client Completer, model, instruction 
 	req := &openrouter.ChatCompletionRequest{
 		Model: model,
 		Messages: []openrouter.Message{
-			{Role: "system", Content: instruction},
-			{Role: "user", Content: sb.String()},
+			{Role: RoleSystem, Content: instruction},
+			{Role: RoleUser, Content: sb.String()},
 		},
 	}
 	if lowTemp {
@@ -163,7 +198,7 @@ func summarizeSegment(ctx context.Context, client Completer, model, instruction 
 		return "", err
 	}
 	summary := strings.TrimSpace(resp.Choices[0].Message.Content)
-	slog.Info("llm message", "role", "assistant", "purpose", "summarize", "model", model, "content_len", len(summary))
+	slog.Info("llm message", "role", RoleAssistant, "purpose", "summarize", "model", model, "content_len", len(summary))
 	return summary, nil
 }
 
@@ -180,7 +215,7 @@ func matchToolBlock(msgs []Message, start int) (int, bool) {
 	j := start
 	for j < len(msgs) {
 		a := msgs[j]
-		if a.Role != "assistant" || len(a.ToolCalls) == 0 {
+		if a.Role != RoleAssistant || len(a.ToolCalls) == 0 {
 			return 0, false
 		}
 		var ok bool
@@ -189,7 +224,7 @@ func matchToolBlock(msgs []Message, start int) (int, bool) {
 			return 0, false
 		}
 		next := msgs[j]
-		if next.Role != "assistant" {
+		if next.Role != RoleAssistant {
 			return 0, false
 		}
 		if len(next.ToolCalls) == 0 {
@@ -201,7 +236,7 @@ func matchToolBlock(msgs []Message, start int) (int, bool) {
 
 func advanceToolResults(msgs []Message, idx int, calls []openrouter.ToolCall) (int, bool) {
 	for _, tc := range calls {
-		if idx >= len(msgs) || msgs[idx].Role != "tool" || msgs[idx].ToolCallID != tc.ID {
+		if idx >= len(msgs) || msgs[idx].Role != RoleTool || msgs[idx].ToolCallID != tc.ID {
 			return 0, false
 		}
 		idx++

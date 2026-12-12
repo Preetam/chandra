@@ -17,12 +17,12 @@ const (
 	Timezone = "America/Los_Angeles"
 	// DefaultModel is used when OPENROUTER_MODEL is unset.
 	DefaultModel = "deepseek/deepseek-v4.1-flash-1017"
-	// MaxTranscriptMsgs caps stored messages per chat thread.
-	MaxTranscriptMsgs = 40
-	// TokenThreshold triggers thread summarization.
-	TokenThreshold = 80_000
-	// ToolCompressThreshold triggers summarization of earlier tool blocks.
-	ToolCompressThreshold = 24_000
+	// TokenThreshold triggers thread summarization (leaving ~200K buffer under 1M context).
+	TokenThreshold = 800_000
+	// MaxTranscriptTokens is the hard persisted token ceiling if summarization fails.
+	MaxTranscriptTokens = 850_000
+	// ToolCompressThreshold triggers summarization of earlier completed tool blocks.
+	ToolCompressThreshold = 200_000
 	// MaxToolResultChars caps one tool output persisted to state.json.
 	MaxToolResultChars = 64_000
 	// MaxToolRoundLoops bounds tool-call iterations in one turn.
@@ -40,6 +40,26 @@ const (
 	imageAttachWindow     = 6
 	maxToolCompressIters  = 12
 	summarizeCompressTemp = 0.2
+)
+
+// Message role, sender, reasoning effort, and built-in tool name constants.
+const (
+	RoleSystem    = "system"
+	RoleUser      = "user"
+	RoleAssistant = "assistant"
+	RoleTool      = "tool"
+
+	SenderSystem = "system"
+
+	EffortHigh = "high"
+	EffortMax  = "max"
+
+	ToolListFiles = "list_files"
+	ToolReadFile  = "read_file"
+	ToolWriteFile = "write_file"
+	ToolEditFile  = "edit_file"
+	ToolSendFile  = "send_file"
+	ToolEval      = "eval"
 )
 
 // LoadTimezone returns the configured household location, falling back to time.Local.

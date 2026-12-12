@@ -24,6 +24,9 @@ const (
 	heartbeatMinGap      = 150 * time.Minute
 	maxDigestBytes       = 12_000
 	maxDigestLinesPerLog = 20
+	systemTurnHistoryMax = 24
+	systemTurnHistoryAge = 7 * 24 * time.Hour
+	systemTurnMaxTokens  = 20_000
 )
 
 var reminderTimeRe = regexp.MustCompile(`\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\b`)
@@ -211,15 +214,15 @@ func (a *app) runNightlyTidyTurn(ctx context.Context, chatID int64, now time.Tim
 	defer cancel()
 
 	snapshot := agent.Thread{Msgs: []agent.Message{{
-		Role:    "user",
+		Role:    agent.RoleUser,
 		Content: agent.BuildNightlyPrompt(now) + digest,
-		Sender:  "system",
+		Sender:  agent.SenderSystem,
 		ChatID:  chatID,
 		Time:    now.In(agent.LoadTimezone()).Format(time.RFC3339),
 	}}}
-	env := agent.InboundEnvelope{Timestamp: now, ChatID: chatID, Sender: "system", Channel: "nightly_tidy"}
+	env := agent.InboundEnvelope{Timestamp: now, ChatID: chatID, Sender: agent.SenderSystem, Channel: "nightly_tidy"}
 	engine := *a.engine
-	engine.ReasoningEffort = "max"
+	engine.ReasoningEffort = agent.EffortMax
 	if _, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory()); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			logModelErr(err)
@@ -227,6 +230,86 @@ func (a *app) runNightlyTidyTurn(ctx context.Context, chatID int64, now time.Tim
 		return
 	}
 	slog.Info("nightly memory consolidation completed")
+}
+
+// scheduleIdleConsolidation arms (or resets) a timer to consolidate chatKey's
+// full warm-cached transcript into MEMORY.md / notes/ after idleConsolidateDelay
+// of silence.
+func (a *app) scheduleIdleConsolidation(chatKey string, chatID int64, gen int) {
+	if idleConsolidateDelay <= 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.root.Err() != nil || a.gen[chatKey] != gen {
+		return
+	}
+	a.stopIdleTimerLocked(chatKey)
+	a.idleTimers[chatKey] = time.AfterFunc(idleConsolidateDelay, func() {
+		a.triggerIdleConsolidation(chatKey, chatID, gen)
+	})
+}
+
+func (a *app) triggerIdleConsolidation(chatKey string, chatID int64, gen int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	delete(a.idleTimers, chatKey)
+	if a.root.Err() != nil || a.gen[chatKey] != gen {
+		return
+	}
+	if _, busy := a.runs[chatKey]; busy {
+		return
+	}
+	a.startRunLocked(chatKey, false, func(ctx context.Context, runGen int) {
+		a.runIdleConsolidationTurn(ctx, chatKey, chatID, runGen, time.Now().In(agent.LoadTimezone()))
+	})
+}
+
+// runIdleConsolidationTurn runs silent max-reasoning memory maintenance directly
+// on top of chatKey's full transcript so the provider's prompt prefix cache stays
+// hot. Nothing is appended to state.json or sent to Telegram.
+func (a *app) runIdleConsolidationTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
+	a.backupStandingAt(now)
+
+	snapshot, ok := a.fullThreadSnapshot(chatKey, gen)
+	if !ok || len(snapshot.Msgs) == 0 {
+		return
+	}
+	turnCtx, cancel := context.WithTimeout(ctx, agent.TurnTimeout)
+	defer cancel()
+
+	snapshot.Msgs = append(snapshot.Msgs, agent.Message{
+		Role:    agent.RoleUser,
+		Content: agent.BuildNightlyPrompt(now),
+		Sender:  agent.SenderSystem,
+		ChatID:  chatID,
+		Time:    now.In(agent.LoadTimezone()).Format(time.RFC3339),
+	})
+	env := agent.InboundEnvelope{Timestamp: now, ChatID: chatID, Sender: agent.SenderSystem, Channel: "idle_tidy"}
+	engine := *a.engine
+	engine.ReasoningEffort = agent.EffortMax
+	if _, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory()); err != nil {
+		if !errors.Is(err, context.Canceled) {
+			logModelErr(err)
+		}
+		return
+	}
+	slog.Info("post-chat memory consolidation completed", "chat_id", chatID)
+}
+
+func (a *app) fullThreadSnapshot(chatKey string, gen int) (agent.Thread, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.gen[chatKey] != gen {
+		return agent.Thread{}, false
+	}
+	t := a.state.Thread(chatKey)
+	msgs := make([]agent.Message, len(t.Msgs))
+	copy(msgs, t.Msgs)
+	t.Msgs = msgs
+	return t, true
 }
 
 func (a *app) runManualHeartbeat(ctx context.Context, chatKey string, gen int, u telegram.Update) {
@@ -241,17 +324,18 @@ func (a *app) runManualHeartbeat(ctx context.Context, chatKey string, gen int, u
 func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
 	hb := loadOptionalText(a.layout.HeartbeatMD)
 	a.runSystemTurn(ctx, systemTurn{
-		chatKey:    chatKey,
-		chatID:     chatID,
-		gen:        gen,
-		now:        now,
-		channel:    "heartbeat",
-		prompt:     agent.BuildHeartbeatPrompt(now, hb),
-		marker:     agent.HeartbeatMarker(now),
-		effort:     "max",
-		timeout:    agent.HeartbeatTimeout,
-		silentLog:  "heartbeat completed silently",
-		compressOK: true,
+		chatKey:       chatKey,
+		chatID:        chatID,
+		gen:           gen,
+		now:           now,
+		channel:       "heartbeat",
+		prompt:        agent.BuildHeartbeatPrompt(now, hb),
+		marker:        agent.HeartbeatMarker(now),
+		effort:        agent.EffortMax,
+		timeout:       agent.HeartbeatTimeout,
+		silentLog:     "heartbeat completed silently",
+		compressOK:    true,
+		readOnlyTools: true,
 	})
 }
 
@@ -268,28 +352,29 @@ func (a *app) runReminderTurn(ctx context.Context, chatKey string, chatID int64,
 		channel:   "reminder",
 		prompt:    agent.BuildReminderPrompt(now, reminders),
 		marker:    fmt.Sprintf("[Reminder] Current time: %s", now.Format("Monday, Jan 02, 2006 15:04 MST")),
-		effort:    "high",
+		effort:    agent.EffortHigh,
 		timeout:   agent.TurnTimeout,
 		silentLog: "reminder check completed silently",
 	})
 }
 
 type systemTurn struct {
-	chatKey    string
-	chatID     int64
-	gen        int
-	now        time.Time
-	channel    string
-	prompt     string
-	marker     string
-	effort     string
-	timeout    time.Duration
-	silentLog  string
-	compressOK bool
+	chatKey       string
+	chatID        int64
+	gen           int
+	now           time.Time
+	channel       string
+	prompt        string
+	marker        string
+	effort        string
+	timeout       time.Duration
+	silentLog     string
+	compressOK    bool
+	readOnlyTools bool
 }
 
 func (a *app) runSystemTurn(ctx context.Context, st systemTurn) {
-	snapshot, ok := a.snapshotThread(st.chatKey, st.gen)
+	snapshot, ok := a.snapshotThread(st.chatKey, st.gen, st.now)
 	if !ok {
 		return
 	}
@@ -300,9 +385,9 @@ func (a *app) runSystemTurn(ctx context.Context, st systemTurn) {
 		a.compactIfNeeded(turnCtx, &snapshot)
 	}
 	sysMsg := agent.Message{
-		Role:    "user",
+		Role:    agent.RoleUser,
 		Content: st.prompt,
-		Sender:  "system",
+		Sender:  agent.SenderSystem,
 		ChatID:  st.chatID,
 		Time:    st.now.In(agent.LoadTimezone()).Format(time.RFC3339),
 	}
@@ -310,7 +395,8 @@ func (a *app) runSystemTurn(ctx context.Context, st systemTurn) {
 
 	engine := *a.engine
 	engine.ReasoningEffort = st.effort
-	env := agent.InboundEnvelope{Timestamp: st.now, ChatID: st.chatID, Sender: "system", Channel: st.channel}
+	engine.ReadOnlyTools = st.readOnlyTools
+	env := agent.InboundEnvelope{Timestamp: st.now, ChatID: st.chatID, Sender: agent.SenderSystem, Channel: st.channel}
 	outcome, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory())
 	if err != nil || ctx.Err() != nil {
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -332,13 +418,48 @@ func (a *app) runSystemTurn(ctx context.Context, st systemTurn) {
 	a.deliver(ctx, st.chatID, 0, outcome.Reply, outcome.Outbound)
 }
 
-func (a *app) snapshotThread(chatKey string, gen int) (agent.Thread, bool) {
+func (a *app) snapshotThread(chatKey string, gen int, now time.Time) (agent.Thread, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.gen[chatKey] != gen {
 		return agent.Thread{}, false
 	}
-	return a.state.Thread(chatKey), true
+	t := a.state.Thread(chatKey)
+	t.Msgs = agent.TrimToTokenLimit(
+		recentTailFromUser(t.Msgs, now, systemTurnHistoryAge, systemTurnHistoryMax),
+		systemTurnMaxTokens,
+	)
+	return t, true
+}
+
+// recentTailFromUser keeps the union of the last minMsgs messages and any
+// messages within maxAge of now, starting at a user message boundary. That way
+// heartbeats keep a whole week of recent context AND still see unanswered pings
+// across quiet gaps without paying to send years of old transcript.
+func recentTailFromUser(msgs []agent.Message, now time.Time, maxAge time.Duration, minMsgs int) []agent.Message {
+	if len(msgs) <= minMsgs {
+		return msgs
+	}
+	start := len(msgs) - minMsgs
+	cutoff := now.Add(-maxAge)
+	for i := start - 1; i >= 0; i-- {
+		if !msgWithinAge(msgs[i], cutoff) {
+			break
+		}
+		start = i
+	}
+	for start < len(msgs) && msgs[start].Role != agent.RoleUser {
+		start++
+	}
+	return msgs[start:]
+}
+
+func msgWithinAge(m agent.Message, cutoff time.Time) bool {
+	if m.Time == "" {
+		return true // assistant replies inherit the surrounding turn's window
+	}
+	t, err := time.Parse(time.RFC3339, m.Time)
+	return err == nil && !t.Before(cutoff)
 }
 
 func (a *app) commitSystemTurn(chatKey string, gen int, marker agent.Message, outcome agent.TurnOutcome) bool {
@@ -410,10 +531,10 @@ func threadDigestLines(msgs []agent.Message) []string {
 }
 
 func digestLine(m agent.Message) (string, bool) {
-	if m.Role != "user" && m.Role != "assistant" {
+	if m.Role != agent.RoleUser && m.Role != agent.RoleAssistant {
 		return "", false
 	}
-	if m.Role == "assistant" && len(m.ToolCalls) > 0 && strings.TrimSpace(m.Content) == "" {
+	if m.Role == agent.RoleAssistant && len(m.ToolCalls) > 0 && strings.TrimSpace(m.Content) == "" {
 		return "", false
 	}
 	line := strings.TrimSpace(agent.MsgToTranscriptLine(m))
@@ -431,11 +552,11 @@ func writeDigestSection(b *strings.Builder, key string, lines []string) {
 }
 
 func isHeartbeatMarker(m agent.Message) bool {
-	return m.Role == "user" && m.Sender == "system" && strings.HasPrefix(m.Content, "[Heartbeat check-in]")
+	return m.Role == agent.RoleUser && m.Sender == agent.SenderSystem && strings.HasPrefix(m.Content, "[Heartbeat check-in]")
 }
 
 func isHumanMessage(m agent.Message) bool {
-	return m.Role == "user" && m.Sender != "system"
+	return m.Role == agent.RoleUser && m.Sender != agent.SenderSystem
 }
 
 // filterUnansweredHeartbeats removes spoken heartbeat turns that received no
@@ -449,7 +570,7 @@ func filterUnansweredHeartbeats(msgs []agent.Message) []agent.Message {
 			continue
 		}
 		end := i + 1
-		for end < len(msgs) && msgs[end].Role != "user" {
+		for end < len(msgs) && msgs[end].Role != agent.RoleUser {
 			end++
 		}
 		if end < len(msgs) && isHumanMessage(msgs[end]) {

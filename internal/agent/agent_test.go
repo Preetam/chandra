@@ -111,10 +111,10 @@ func toolResp(id, name, args string) *openrouter.ChatCompletionResponse {
 	}
 }
 
-func requestWithRole(role string) any {
+func requestWithToolRole() any {
 	return mock.MatchedBy(func(req *openrouter.ChatCompletionRequest) bool {
 		for _, msg := range req.Messages {
-			if msg.Role == role {
+			if msg.Role == agent.RoleTool {
 				return true
 			}
 		}
@@ -131,7 +131,7 @@ func TestBuiltinToolsRegisteredAndClean(t *testing.T) {
 	for _, d := range reg.Definitions() {
 		names[d.Function.Name] = true
 	}
-	for _, want := range []string{"list_files", "read_file", "write_file", "edit_file", "send_file"} {
+	for _, want := range []string{"list_files", "read_file", "write_file", "edit_file", "send_file", "eval"} {
 		require.True(t, names[want], "missing %s", want)
 	}
 	for _, legacy := range []string{"read_memory", "edit_memory", "read_persona", "edit_persona", "read_always", "edit_always"} {
@@ -196,7 +196,7 @@ func TestEngineRunTurnWithMockWorkspaceAndConfirmation(t *testing.T) {
 	}))
 
 	llm := newMockCompleter(t)
-	llm.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp("Reply /confirm."), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("Reply /confirm."), nil).Once()
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "buy", `{"item":"tea"}`), nil).Once()
 
 	engine := &agent.Engine{Client: llm, Model: "m", Registry: reg, Workspace: ws}
@@ -222,7 +222,7 @@ func TestWorkspaceToolStrippingDropsIntermediateProse(t *testing.T) {
 	llm := newMockCompleter(t)
 	r0 := toolResp("c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: payroll\n","new_text":"Payroll: done\n"}`)
 	r0.Choices[0].Message.Content = "Draft intermediate prose."
-	llm.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp("Payroll marked done."), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("Payroll marked done."), nil).Once()
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(r0, nil).Once()
 
 	engine := &agent.Engine{Client: llm, Model: "m", Registry: reg, Workspace: ws}
@@ -249,7 +249,7 @@ func TestReadFileAndSendFileReturnExplicitResults(t *testing.T) {
 	require.NoError(t, agent.RegisterBuiltinTools(reg, ws))
 
 	llm := newMockCompleter(t)
-	llm.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp("Sent it."), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("Sent it."), nil).Once()
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "send_file", `{"path":"inbox/1-pic.jpg","kind":"photo"}`), nil).Once()
 
 	engine := &agent.Engine{Client: llm, Model: "m", Registry: reg, Workspace: ws}
@@ -260,7 +260,7 @@ func TestReadFileAndSendFileReturnExplicitResults(t *testing.T) {
 
 	// read_file attaches the image on the next completion round with zero context.Value hacks.
 	llm2 := newMockCompleter(t)
-	llm2.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp("Red pixel."), nil).Once()
+	llm2.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("Red pixel."), nil).Once()
 	llm2.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c2", "read_file", `{"path":"inbox/1-pic.jpg"}`), nil).Once()
 
 	engine2 := &agent.Engine{Client: llm2, Model: "m", Registry: reg, Workspace: ws}
@@ -289,7 +289,7 @@ func TestEnvelopeStrippingAndToolErrorPropagation(t *testing.T) {
 	}))
 
 	llm := newMockCompleter(t)
-	llm.On("ChatCompletion", mock.Anything, requestWithRole("tool")).Return(textResp("It failed."), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("It failed."), nil).Once()
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "fail", `{}`), nil).Once()
 
 	engine := &agent.Engine{Client: llm, Model: "m", Registry: reg}
@@ -300,4 +300,52 @@ func TestEnvelopeStrippingAndToolErrorPropagation(t *testing.T) {
 	hb := agent.BuildHeartbeatPrompt(time.Date(2026, time.December, 11, 7, 30, 0, 0, agent.LoadTimezone()), agent.DefaultHeartbeatMarkdown)
 	require.Contains(t, hb, "never invent trips")
 	require.NotContains(t, agent.DefaultHeartbeatMarkdown, "time-critical deadline arrives")
+}
+
+func TestReadOnlyToolsAndTextReadFileStripping(t *testing.T) {
+	layout := workspace.NewLayout(t.TempDir())
+	require.NoError(t, layout.EnsureDirs())
+	ws := workspace.New(layout)
+	_, err := ws.Write("notes/groceries.md", "# Groceries\n- milk\n")
+	require.NoError(t, err)
+
+	reg := &agent.Registry{}
+	require.NoError(t, agent.RegisterBuiltinTools(reg, ws))
+
+	llm := newMockCompleter(t)
+	llm.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("Just milk."), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "read_file", `{"path":"notes/groceries.md"}`), nil).Once()
+
+	engine := &agent.Engine{Client: llm, Model: "m", Registry: reg, Workspace: ws, ReadOnlyTools: true}
+	out, err := engine.RunTurn(context.Background(), agent.Thread{Msgs: []agent.Message{{Role: "user", Content: "list?"}}}, agent.InboundEnvelope{}, "", "")
+	require.NoError(t, err)
+	require.Equal(t, "Just milk.", out.Reply)
+
+	// Text-only read_file on notes/ is stripped from persisted state.
+	require.Len(t, out.Persisted, 1)
+	require.Equal(t, "Just milk.", out.Persisted[0].Content)
+
+	// ReadOnlyTools omits write_file and edit_file from the completion request.
+	for _, tool := range llm.request(0).Tools {
+		if tool.Function != nil {
+			require.NotEqual(t, "write_file", tool.Function.Name)
+			require.NotEqual(t, "edit_file", tool.Function.Name)
+		}
+	}
+}
+
+func TestTrimToTokenLimitPreservesUserBoundary(t *testing.T) {
+	big := strings.Repeat("x", 400) // ~100 tokens
+	msgs := []agent.Message{
+		{Role: "user", Content: big},
+		{Role: "assistant", Content: "a1"},
+		{Role: "tool", ToolCallID: "c1", Content: "t1"},
+		{Role: "user", Content: "second"},
+		{Role: "assistant", Content: "a2"},
+	}
+	got := agent.TrimToTokenLimit(msgs, 50)
+	require.Len(t, got, 2)
+	require.Equal(t, "user", got[0].Role)
+	require.Equal(t, "second", got[0].Content)
+	require.Equal(t, "a2", got[1].Content)
 }

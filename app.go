@@ -23,6 +23,10 @@ const (
 	shutdownWait     = 8 * time.Second
 )
 
+// idleConsolidateDelay is how long a chat must stay quiet before running
+// warm-cache post-chat memory consolidation. Tests shorten it.
+var idleConsolidateDelay = 4 * time.Minute
+
 const helpText = `Send a message, a photo, or a voice note. I can answer, use tools, and send files back.
 
 /cancel stops the current task
@@ -84,10 +88,11 @@ type app struct {
 	tidyRunning    bool
 	lastReminderAt time.Time
 
-	runs   map[string]*chatRun
-	queues map[string][]telegram.Update
-	gen    map[string]int
-	wg     sync.WaitGroup
+	runs       map[string]*chatRun
+	queues     map[string][]telegram.Update
+	gen        map[string]int
+	idleTimers map[string]*time.Timer
+	wg         sync.WaitGroup
 }
 
 func newApp(cfg appConfig) *app {
@@ -111,6 +116,7 @@ func newApp(cfg appConfig) *app {
 		runs:          map[string]*chatRun{},
 		queues:        map[string][]telegram.Update{},
 		gen:           map[string]int{},
+		idleTimers:    map[string]*time.Timer{},
 		engine: &agent.Engine{
 			Client:    cfg.LLM,
 			Model:     cfg.Model,
@@ -244,6 +250,7 @@ func (a *app) cancelReplyLocked(chatKey string) string {
 }
 
 func (a *app) enqueueOrLaunchLocked(chatKey string, u telegram.Update) (int64, string) {
+	a.stopIdleTimerLocked(chatKey)
 	if run, busy := a.runs[chatKey]; busy {
 		if run.preemptible {
 			run.cancel()
@@ -309,6 +316,7 @@ func (a *app) cancelChatLocked(chatKey string) (wasBusy, hadPending bool) {
 
 func (a *app) resetChatLocked(chatKey string) {
 	a.gen[chatKey]++
+	a.stopIdleTimerLocked(chatKey)
 	if run, ok := a.runs[chatKey]; ok {
 		run.cancel()
 		delete(a.runs, chatKey)
@@ -319,6 +327,13 @@ func (a *app) resetChatLocked(chatKey string) {
 	}
 	a.state.Threads[chatKey] = agent.Thread{Msgs: []agent.Message{}}
 	_ = a.saveStateLocked()
+}
+
+func (a *app) stopIdleTimerLocked(chatKey string) {
+	if t, ok := a.idleTimers[chatKey]; ok {
+		t.Stop()
+		delete(a.idleTimers, chatKey)
+	}
 }
 
 func (a *app) startRunLocked(chatKey string, preemptible bool, fn func(ctx context.Context, gen int)) {
@@ -462,6 +477,7 @@ func (a *app) executeAndDeliverUserTurn(ctx context.Context, chatKey string, gen
 		return
 	}
 	a.deliver(ctx, msg.Chat.ID, msg.MessageID, outcome.Reply, outcome.Outbound)
+	a.scheduleIdleConsolidation(chatKey, msg.Chat.ID, gen)
 }
 
 func (a *app) compactIfNeeded(ctx context.Context, thread *agent.Thread) {
@@ -545,7 +561,7 @@ func (a *app) commitConfirm(chatKey string, gen int, out string) bool {
 		return false
 	}
 	thread := a.state.Thread(chatKey)
-	thread.Msgs = appendAndCap(thread.Msgs, agent.Message{Role: "assistant", Content: out})
+	thread.Msgs = appendAndCap(thread.Msgs, agent.Message{Role: agent.RoleAssistant, Content: out})
 	thread.Pending = nil
 	a.state.Threads[chatKey] = thread
 	_ = a.saveStateLocked()
@@ -729,7 +745,7 @@ func buildSavedFile(dest string, att telegram.InboundAttachment) savedFile {
 
 func buildUserMsg(m *telegram.Message, in inboundInput) agent.Message {
 	msg := agent.Message{
-		Role:       "user",
+		Role:       agent.RoleUser,
 		Content:    in.Text,
 		Voice:      in.Voice,
 		Sender:     telegram.SenderLabel(m),
@@ -756,14 +772,16 @@ func buildUserMsg(m *telegram.Message, in inboundInput) agent.Message {
 }
 
 func appendAndCap(msgs []agent.Message, added ...agent.Message) []agent.Message {
-	msgs = append(msgs, added...)
-	if len(msgs) > agent.MaxTranscriptMsgs {
-		return msgs[len(msgs)-agent.MaxTranscriptMsgs:]
-	}
-	return msgs
+	return agent.TrimToTokenLimit(append(msgs, added...), agent.MaxTranscriptTokens)
 }
 
 func (a *app) waitShutdown() {
+	a.mu.Lock()
+	for k := range a.idleTimers {
+		a.stopIdleTimerLocked(k)
+	}
+	a.mu.Unlock()
+
 	done := make(chan struct{})
 	go func() {
 		a.wg.Wait()

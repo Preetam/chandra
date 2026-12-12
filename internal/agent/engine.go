@@ -18,12 +18,15 @@ type Engine struct {
 	Workspace workspace.Store
 	// ReasoningEffort overrides the default "high" effort for this turn.
 	ReasoningEffort string
+	// ReadOnlyTools omits write_file and edit_file from tool definitions
+	// (used for daytime heartbeats so they cannot attempt routine edits).
+	ReadOnlyTools bool
 }
 
 // RunTurn executes model completions and local tool calls until the model
 // produces a final reply or hits MaxToolRoundLoops.
 func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope, persona, memory string) (TurnOutcome, error) {
-	tools := append(e.Registry.Definitions(), ServerTools()...)
+	tools := append(e.toolDefinitions(), ServerTools()...)
 	sysPrompt := BuildSystemPrompt(thread, persona)
 	notes := e.workspaceNotes()
 	logInboundUser(thread.Msgs, env)
@@ -66,6 +69,21 @@ func (e *Engine) workspaceNotes() []string {
 	return e.Workspace.Notes()
 }
 
+func (e *Engine) toolDefinitions() []openrouter.Tool {
+	defs := e.Registry.Definitions()
+	if !e.ReadOnlyTools {
+		return defs
+	}
+	filtered := make([]openrouter.Tool, 0, len(defs))
+	for _, d := range defs {
+		if d.Function != nil && (d.Function.Name == ToolWriteFile || d.Function.Name == ToolEditFile) {
+			continue
+		}
+		filtered = append(filtered, d)
+	}
+	return filtered
+}
+
 func (e *Engine) buildRequest(sysPrompt, memory string, notes []string, prior, turnMsgs []Message, tools []openrouter.Tool) *openrouter.ChatCompletionRequest {
 	history := make([]Message, 0, len(prior)+len(turnMsgs))
 	history = append(history, prior...)
@@ -74,7 +92,7 @@ func (e *Engine) buildRequest(sysPrompt, memory string, notes []string, prior, t
 
 	effort := e.ReasoningEffort
 	if effort == "" {
-		effort = "high"
+		effort = EffortHigh
 	}
 	return &openrouter.ChatCompletionRequest{
 		Model:        e.Model,
@@ -97,7 +115,7 @@ func (e *Engine) finishTurn(choice openrouter.Choice, round int, turnMsgs []Mess
 		"finish_reason", choice.FinishReason,
 	)
 	if stored != "" && !IsNoResponse(stored) {
-		turnMsgs = append(turnMsgs, Message{Role: "assistant", Content: stored})
+		turnMsgs = append(turnMsgs, Message{Role: RoleAssistant, Content: stored})
 	}
 	outcome.Persisted = FilterPersistedTurnMsgs(turnMsgs)
 	outcome.Reply = reply
@@ -106,11 +124,11 @@ func (e *Engine) finishTurn(choice openrouter.Choice, round int, turnMsgs []Mess
 
 func (e *Engine) executeToolRound(ctx context.Context, round int, msg openrouter.Message, calls []openrouter.ToolCall, outcome *TurnOutcome) ([]Message, bool) {
 	assignMissingCallIDs(calls, round)
-	slog.Info("llm message", "role", "assistant", "round", round, "model", e.Model, "tool_call_count", len(calls))
+	slog.Info("llm message", "role", RoleAssistant, "round", round, "model", e.Model, "tool_call_count", len(calls))
 
 	out := make([]Message, 0, 1+len(calls))
 	out = append(out, Message{
-		Role:             "assistant",
+		Role:             RoleAssistant,
 		Content:          StripAssistantEnvelopes(msg.Content),
 		ToolCalls:        calls,
 		Reasoning:        msg.Reasoning,
@@ -152,7 +170,7 @@ func (e *Engine) runOneTool(ctx context.Context, round int, tc openrouter.ToolCa
 
 func toolResultMsg(tc openrouter.ToolCall, content string, viewed *workspace.ViewedMedia) Message {
 	m := Message{
-		Role:       "tool",
+		Role:       RoleTool,
 		ToolCallID: tc.ID,
 		Name:       tc.Function.Name,
 		Content:    content,
@@ -212,9 +230,9 @@ func ClipToolErr(err error) string {
 // latest user message, and any tool rounds appended after it.
 func AssembleTurnMessages(sysContent, memory string, notes []string, history []Message, ws workspace.Store, keepFrom, pdfFrom int) []openrouter.Message {
 	converted := msgsToOpenRouter(history, ws, keepFrom, pdfFrom)
-	mem := openrouter.Message{Role: "user", Content: BuildMemoryBlock(memory, notes)}
+	mem := openrouter.Message{Role: RoleUser, Content: BuildMemoryBlock(memory, notes)}
 	out := make([]openrouter.Message, 0, len(converted)+2)
-	out = append(out, openrouter.Message{Role: "system", Content: sysContent})
+	out = append(out, openrouter.Message{Role: RoleSystem, Content: sysContent})
 	idx := lastUserMessageIndex(history)
 	if idx < 0 || idx > len(converted) {
 		return append(append(out, converted...), mem)
@@ -240,9 +258,9 @@ func msgsToOpenRouter(msgs []Message, ws workspace.Store, keepFrom, pdfFrom int)
 func toOpenRouterMessage(msgs []Message, idx int, m Message, ws workspace.Store) openrouter.Message {
 	content := m.Content
 	switch m.Role {
-	case "user":
+	case RoleUser:
 		content = WrapUserMessage(m, ws)
-	case "assistant":
+	case RoleAssistant:
 		content = StripAssistantEnvelopes(content)
 	}
 	om := openrouter.Message{
@@ -252,7 +270,7 @@ func toOpenRouterMessage(msgs []Message, idx int, m Message, ws workspace.Store)
 		ReasoningDetails: m.ReasoningDetails,
 		ToolCalls:        normalizeToolCalls(m.ToolCalls),
 	}
-	if m.Role == "tool" {
+	if m.Role == RoleTool {
 		om.ToolCallID = m.ToolCallID
 		om.Name = m.Name
 		if om.Name == "" {
@@ -282,13 +300,13 @@ func attachMedia(om *openrouter.Message, m Message, ws workspace.Store, allowIma
 
 func mediaRelOf(m Message, allowImages bool) string {
 	switch m.Role {
-	case "user":
+	case RoleUser:
 		if !allowImages {
 			return ""
 		}
 		_, rel := resolveUserAttachment(m)
 		return rel
-	case "tool":
+	case RoleTool:
 		if m.AttachRel != "" {
 			return m.AttachRel
 		}
@@ -298,17 +316,18 @@ func mediaRelOf(m Message, allowImages bool) string {
 	}
 }
 
-// FilterPersistedTurnMsgs strips internal workspace-maintenance tool rounds
-// (list_files, write_file, edit_file) and any intermediate prose attached to
-// them so only the final delivered reply persists to state.json.
+// FilterPersistedTurnMsgs strips internal workspace tool rounds (list_files,
+// write_file, edit_file, and text-only read_file results) and any intermediate
+// prose attached to them so stale file dumps never linger in state.json.
 func FilterPersistedTurnMsgs(msgs []Message) []Message {
+	droppedIDs := strippedToolCallIDs(msgs)
 	out := make([]Message, 0, len(msgs))
 	for _, m := range msgs {
-		if m.Role == "tool" && IsWorkspaceTool(m.Name) {
+		if m.Role == RoleTool && droppedIDs[m.ToolCallID] {
 			continue
 		}
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			kept := filterNonWorkspaceCalls(m.ToolCalls)
+		if m.Role == RoleAssistant && len(m.ToolCalls) > 0 {
+			kept := filterKeptCalls(m.ToolCalls, droppedIDs)
 			if len(kept) == 0 {
 				continue
 			}
@@ -319,10 +338,23 @@ func FilterPersistedTurnMsgs(msgs []Message) []Message {
 	return out
 }
 
-func filterNonWorkspaceCalls(calls []openrouter.ToolCall) []openrouter.ToolCall {
+func strippedToolCallIDs(msgs []Message) map[string]bool {
+	ids := map[string]bool{}
+	for _, m := range msgs {
+		if m.Role != RoleTool {
+			continue
+		}
+		if IsWorkspaceTool(m.Name) || (m.Name == ToolReadFile && m.AttachRel == "" && m.ImageRel == "") {
+			ids[m.ToolCallID] = true
+		}
+	}
+	return ids
+}
+
+func filterKeptCalls(calls []openrouter.ToolCall, dropped map[string]bool) []openrouter.ToolCall {
 	kept := make([]openrouter.ToolCall, 0, len(calls))
 	for _, tc := range calls {
-		if !IsWorkspaceTool(tc.Function.Name) {
+		if !dropped[tc.ID] && !IsWorkspaceTool(tc.Function.Name) {
 			kept = append(kept, tc)
 		}
 	}
@@ -367,7 +399,7 @@ func normalizeToolCalls(tcs []openrouter.ToolCall) []openrouter.ToolCall {
 func inferToolName(msgs []Message, toolIdx int) string {
 	id := msgs[toolIdx].ToolCallID
 	for i := toolIdx - 1; i >= 0; i-- {
-		if msgs[i].Role != "assistant" {
+		if msgs[i].Role != RoleAssistant {
 			continue
 		}
 		for _, tc := range msgs[i].ToolCalls {
@@ -381,7 +413,7 @@ func inferToolName(msgs []Message, toolIdx int) string {
 
 func lastUserMessageIndex(msgs []Message) int {
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == "user" {
+		if msgs[i].Role == RoleUser {
 			return i
 		}
 	}

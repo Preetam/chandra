@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,6 +98,9 @@ type hearingLLM struct {
 
 func (h *hearingLLM) Transcribe(_ context.Context, _ []byte, format string) (string, error) {
 	h.format = format
+	if h.transcript == "" {
+		return "", errors.New("empty transcript")
+	}
 	return h.transcript, nil
 }
 
@@ -150,6 +154,10 @@ func waitForSignal(t *testing.T, ch <-chan struct{}) {
 
 func testApp(t *testing.T, llm agent.Completer, groupID int64) (*app, *mockBot, workspace.Layout) {
 	t.Helper()
+	prevDelay := idleConsolidateDelay
+	idleConsolidateDelay = 0
+	t.Cleanup(func() { idleConsolidateDelay = prevDelay })
+
 	layout := workspace.NewLayout(t.TempDir())
 	require.NoError(t, layout.EnsureDirs())
 	ws := workspace.New(layout)
@@ -331,4 +339,82 @@ func TestDigestThreadsExcludesUnansweredHeartbeats(t *testing.T) {
 	require.Contains(t, got, "skipped")
 	require.NotContains(t, got, "Unanswered nag")
 	require.NotContains(t, got, "Chat -200")
+}
+
+func TestHeartbeatSendsOnlyRecentTailNotFullHistory(t *testing.T) {
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, reqContaining("[Heartbeat check-in]")).Return(textResp("[[no response]]"), nil).Once()
+
+	a, _, layout := testApp(t, llm, 0)
+	require.NoError(t, workspace.EnsureFile(layout.HeartbeatMD, agent.DefaultHeartbeatMarkdown))
+
+	// Populate 60 old messages (>24h ago) so the 24-message floor applies.
+	loc := agent.LoadTimezone()
+	oldStamp := time.Date(2026, time.November, 1, 10, 0, 0, 0, loc).Format(time.RFC3339)
+	msgs := make([]agent.Message, 0, 60)
+	for i := range 30 {
+		msgs = append(msgs,
+			agent.Message{Role: "user", Sender: "P", Time: oldStamp, Content: "old msg " + string(rune('A'+i%26))},
+			agent.Message{Role: "assistant", Content: "old reply"},
+		)
+	}
+	a.state.Threads["7"] = agent.Thread{Msgs: msgs}
+
+	a.checkScheduleAt(time.Date(2026, time.December, 12, 7, 30, 0, 0, loc))
+	a.wg.Wait()
+
+	// system + <=24 history + memory + heartbeat prompt <= 27 messages.
+	require.LessOrEqual(t, len(llm.request(0).Messages), systemTurnHistoryMax+3)
+	// Full 60-message history remains intact on disk for interactive chat.
+	require.Len(t, a.state.Threads["7"].Msgs, 60)
+}
+
+func TestRecentTailKeepsFullBusyDayBeyond24Messages(t *testing.T) {
+	loc := agent.LoadTimezone()
+	now := time.Date(2026, time.December, 12, 19, 30, 0, 0, loc)
+	oldStamp := now.Add(-72 * time.Hour).Format(time.RFC3339)
+	todayStamp := now.Add(-6 * time.Hour).Format(time.RFC3339)
+
+	msgs := make([]agent.Message, 0, 32)
+	msgs = append(msgs,
+		agent.Message{Role: agent.RoleUser, Sender: "P", Time: oldStamp, Content: "days ago"},
+		agent.Message{Role: agent.RoleAssistant, Content: "old reply"},
+	)
+	for range 15 {
+		msgs = append(msgs,
+			agent.Message{Role: agent.RoleUser, Sender: "P", Time: todayStamp, Content: "busy today"},
+			agent.Message{Role: agent.RoleAssistant, Content: "ok"},
+		)
+	}
+	got := recentTailFromUser(msgs, now, 24*time.Hour, 24)
+	require.Len(t, got, 30)
+	require.Equal(t, "busy today", got[0].Content)
+}
+
+func TestIdleConsolidationFiresAfterSilenceOnWarmTranscript(t *testing.T) {
+	done := make(chan struct{})
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, reqContaining("bought milk")).Return(textResp("Got it."), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, reqWithRole("tool")).
+		Run(func(mock.Arguments) { close(done) }).
+		Return(textResp("[[no response]]"), nil).Once()
+	llm.On("ChatCompletion", mock.Anything, reqContaining("Nightly memory maintenance")).
+		Return(toolResp("c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: milk\n","new_text":"Done: milk\n"}`), nil).Once()
+
+	a, bot, layout := testApp(t, llm, 0)
+	idleConsolidateDelay = 20 * time.Millisecond
+	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: milk\n"), 0o600))
+	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
+	bot.On("SendReply", int64(7), "Got it.", 1).Return(nil).Once()
+
+	a.acceptUpdate(userMsgUpdate(1, 7, 7, "private", "bought milk"))
+	waitForSignal(t, done)
+	a.wg.Wait()
+
+	require.Equal(t, "Done: milk\n", a.workspace.LoadMemory())
+	// Idle consolidation saw the exact prior user+assistant turn (warm prefix cache) and did not persist itself.
+	req := llm.request(1)
+	require.Equal(t, "max", req.Reasoning.Effort)
+	require.GreaterOrEqual(t, len(req.Messages), 5)
+	require.Len(t, a.state.Threads["7"].Msgs, 2)
 }

@@ -87,8 +87,8 @@ func (r *Registry) Call(ctx context.Context, name, rawArgs string) (ToolResult, 
 	return t.Handler(callCtx, args)
 }
 
-// RegisterBuiltinTools adds list_files, read_file, write_file, edit_file, and
-// send_file backed by ws.
+// RegisterBuiltinTools adds list_files, read_file, write_file, edit_file,
+// send_file, and eval backed by ws.
 func RegisterBuiltinTools(r *Registry, ws workspace.Store) error {
 	builtins := []Tool{
 		listFilesTool(ws),
@@ -96,6 +96,7 @@ func RegisterBuiltinTools(r *Registry, ws workspace.Store) error {
 		writeFileTool(ws),
 		editFileTool(ws),
 		sendFileTool(ws),
+		evalTool(),
 	}
 	for _, t := range builtins {
 		if err := r.Register(t); err != nil {
@@ -107,7 +108,7 @@ func RegisterBuiltinTools(r *Registry, ws workspace.Store) error {
 
 func listFilesTool(ws workspace.Store) Tool {
 	return Tool{
-		Name:        "list_files",
+		Name:        ToolListFiles,
 		Description: "List files in the workspace (PERSONA.md, MEMORY.md, notes/*, inbox/*). Pass an optional dir such as \"notes\" or \"inbox\".",
 		Parameters:  OptionalProps(Prop("dir", "string", "Optional subdirectory relative to the data directory")),
 		Handler: func(ctx context.Context, args map[string]any) (ToolResult, error) {
@@ -122,7 +123,7 @@ func listFilesTool(ws workspace.Store) Tool {
 
 func readFileTool(ws workspace.Store) Tool {
 	return Tool{
-		Name:        "read_file",
+		Name:        ToolReadFile,
 		Description: "Read a file under the data directory (e.g. notes/groceries.md or inbox/320-photo.jpg). Text is returned as text; JPEG, PNG, GIF, or PDF files are attached so you can see them.",
 		Parameters:  RequiredProps(Prop("path", "string", "Path relative to the data directory")),
 		Handler: func(ctx context.Context, args map[string]any) (ToolResult, error) {
@@ -140,7 +141,7 @@ func readFileTool(ws workspace.Store) Tool {
 
 func writeFileTool(ws workspace.Store) Tool {
 	return Tool{
-		Name: "write_file",
+		Name: ToolWriteFile,
 		Description: "Create or overwrite a markdown file in the workspace (MEMORY.md, PERSONA.md, or notes/<name>.md). " +
 			"Only store user-stated facts, confirmed dates, lists, or requested tool results tagged with [who, date].",
 		Parameters: RequiredProps(
@@ -159,7 +160,7 @@ func writeFileTool(ws workspace.Store) Tool {
 
 func editFileTool(ws workspace.Store) Tool {
 	return Tool{
-		Name: "edit_file",
+		Name: ToolEditFile,
 		Description: "Replace an exact substring in MEMORY.md, PERSONA.md, or notes/<name>.md. " +
 			"Copy old_text verbatim from the raw file text so it matches once. Empty old_text appends new_text; empty new_text removes old_text.",
 		Parameters: RequiredProps(
@@ -179,7 +180,7 @@ func editFileTool(ws workspace.Store) Tool {
 
 func sendFileTool(ws workspace.Store) Tool {
 	return Tool{
-		Name:        "send_file",
+		Name:        ToolSendFile,
 		Description: "Queue a file from the data directory to send to the user with your reply. path is relative (e.g. inbox/1-notes.txt). kind is document or photo.",
 		Parameters: map[string]any{
 			"type": "object",
@@ -257,7 +258,7 @@ func LocalToolCalls(calls []openrouter.ToolCall) []openrouter.ToolCall {
 // transcripts after a turn completes because workspace files live on disk.
 func IsWorkspaceTool(name string) bool {
 	switch name {
-	case "list_files", "write_file", "edit_file":
+	case ToolListFiles, ToolWriteFile, ToolEditFile:
 		return true
 	default:
 		return false

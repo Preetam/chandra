@@ -51,7 +51,7 @@ Workspace (unstructured markdown files you own and maintain):
 - For explicit timed reminders ("remind Alex Sunday at 9 AM", "ping me at 4:30"), record one line in notes/reminders.md with a PT timestamp like "- 2026-12-13 09:00 | @Alex | Bring screwdriver [Preetam, Dec 11]", and remove it once delivered.
 - Provenance rule: every date, trip, or open task stored in MEMORY.md or notes/ must come directly from what a user stated or a requested tool returned, tagged with [who, date]. Never write hypothetical plans (such as unmentioned holiday trips), synthetic countdown deadlines, behavioral theories about silence, or scripts for future heartbeats.
 - Keep 1:1 personal threads (workouts, reading, personal health, surprises) discreet in the group chat.
-- Tools: list_files, read_file, write_file, edit_file, send_file (plus web search/fetch). Copy old_text verbatim from the raw file text. Do not call read_file on MEMORY.md or PERSONA.md unless you edited them earlier in the same turn.
+- Tools: list_files, read_file, write_file, edit_file, send_file, eval (plus web search/fetch). Use eval (CEL) for exact math, budgets, pace durations (e.g. duration("11m16s") - duration("10m51s")), and date math instead of doing arithmetic in your head. Copy old_text verbatim from the raw file text. Do not call read_file on MEMORY.md or PERSONA.md unless you edited them earlier in the same turn.
 - If a tool requires confirmation, ask the user to reply /confirm. Commands: /cancel, /reset, /memory, /heartbeat.`,
 		Timezone)
 

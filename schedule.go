@@ -5,11 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Preetam/chandra/internal/agent"
@@ -20,17 +17,12 @@ import (
 const (
 	scheduleTickInterval = 1 * time.Minute
 	backupCheckInterval  = time.Hour
-	reminderCooldown     = 10 * time.Minute
+	attemptCooldown      = 10 * time.Minute
 	heartbeatMinGap      = 150 * time.Minute
-	maxDigestBytes       = 12_000
-	maxDigestLinesPerLog = 20
-	nightlyDigestMaxAge  = 36 * time.Hour
 	systemTurnHistoryMax = 24
 	systemTurnHistoryAge = 7 * 24 * time.Hour
 	systemTurnMaxTokens  = 20_000
 )
-
-var reminderTimeRe = regexp.MustCompile(`\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\b`)
 
 // isHeartbeatSlot reports whether (hour, minute) in PT falls inside one of
 // the scheduled check-in slots: 7:30, 12:00, 15:00, 19:30, or 23:00.
@@ -52,41 +44,11 @@ func isNightlyTidySlot(hour, minute int) bool {
 	return hour == 2 && minute >= 30
 }
 
-// hasDueReminder reports whether notes/reminders.md contains any non-heading
-// line whose YYYY-MM-DD HH:MM timestamp (in now's zone) is at or before now.
-func hasDueReminder(path string, now time.Time) bool {
-	if path == "" {
-		return false
-	}
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) == 0 {
-		return false
-	}
-	for line := range strings.Lines(string(b)) {
-		if lineDueAt(line, now) {
-			return true
-		}
-	}
-	return false
-}
-
-func lineDueAt(line string, now time.Time) bool {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-		return false
-	}
-	m := reminderTimeRe.FindStringSubmatch(trimmed)
-	if len(m) < 2 {
-		return false
-	}
-	due, err := time.ParseInLocation("2006-01-02 15:04", m[1], now.Location())
-	return err == nil && !due.After(now)
+func withinCooldown(last, now time.Time, d time.Duration) bool {
+	return !last.IsZero() && now.Sub(last) < d
 }
 
 func (a *app) runScheduleLoop(ctx context.Context) {
-	a.wg.Add(1)
-	defer a.wg.Done()
-
 	ticker := time.NewTicker(scheduleTickInterval)
 	defer ticker.Stop()
 	for {
@@ -100,11 +62,10 @@ func (a *app) runScheduleLoop(ctx context.Context) {
 }
 
 func (a *app) checkScheduleAt(now time.Time) {
-	if a.checkDueRemindersAt(now) {
-		return
-	}
 	if isNightlyTidySlot(now.Hour(), now.Minute()) {
 		a.checkNightlyTidyAt(now)
+	}
+	if a.checkDueRemindersAt(now) {
 		return
 	}
 	if isHeartbeatSlot(now.Hour(), now.Minute()) {
@@ -119,11 +80,11 @@ func (a *app) checkHeartbeatAt(now time.Time) {
 	if a.primaryChatID == 0 || heartbeatRanRecently(a.state.LastHeartbeatAt, now) {
 		return
 	}
-	if !a.lastHeartbeatAttempt.IsZero() && now.Sub(a.lastHeartbeatAttempt) < reminderCooldown {
+	if withinCooldown(a.lastHeartbeatAttempt, now, attemptCooldown) {
 		return
 	}
 	chatKey := strconv.FormatInt(a.primaryChatID, 10)
-	if a.chatBusyLocked(chatKey) {
+	if a.slotLocked(chatKey).busy() {
 		return
 	}
 	a.lastHeartbeatAttempt = now
@@ -149,14 +110,11 @@ func (a *app) checkDueRemindersAt(now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.primaryChatID == 0 {
-		return false
-	}
-	if !a.lastReminderAt.IsZero() && now.Sub(a.lastReminderAt) < reminderCooldown {
+	if a.primaryChatID == 0 || withinCooldown(a.lastReminderAt, now, attemptCooldown) {
 		return false
 	}
 	chatKey := strconv.FormatInt(a.primaryChatID, 10)
-	if a.chatBusyLocked(chatKey) {
+	if a.slotLocked(chatKey).busy() {
 		return false
 	}
 	a.lastReminderAt = now
@@ -174,7 +132,7 @@ func (a *app) checkNightlyTidyAt(now time.Time) {
 	if a.primaryChatID == 0 || a.tidyRunning || sameCalendarDay(a.state.LastTidyAt, now) {
 		return
 	}
-	if !a.lastTidyAttempt.IsZero() && now.Sub(a.lastTidyAttempt) < reminderCooldown {
+	if withinCooldown(a.lastTidyAttempt, now, attemptCooldown) {
 		return
 	}
 	a.lastTidyAttempt = now
@@ -254,20 +212,20 @@ func (a *app) recordHeartbeatCompleted(now time.Time) {
 }
 
 // scheduleIdleConsolidation arms (or resets) a timer to consolidate chatKey's
-// full warm-cached transcript into MEMORY.md / notes/ after idleConsolidateDelay
-// of silence.
+// full warm-cached transcript into MEMORY.md / notes/ after idleDelay of silence.
 func (a *app) scheduleIdleConsolidation(chatKey string, chatID int64, gen int) {
-	if idleConsolidateDelay <= 0 {
+	if a.idleDelay <= 0 {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.root.Err() != nil || a.gen[chatKey] != gen {
+	slot := a.slotLocked(chatKey)
+	if a.root.Err() != nil || slot.gen != gen {
 		return
 	}
-	a.stopIdleTimerLocked(chatKey)
-	a.idleTimers[chatKey] = time.AfterFunc(idleConsolidateDelay, func() {
+	slot.stopIdleTimer()
+	slot.idleTimer = time.AfterFunc(a.idleDelay, func() {
 		a.triggerIdleConsolidation(chatKey, chatID, gen)
 	})
 }
@@ -276,11 +234,9 @@ func (a *app) triggerIdleConsolidation(chatKey string, chatID int64, gen int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	delete(a.idleTimers, chatKey)
-	if a.root.Err() != nil || a.gen[chatKey] != gen {
-		return
-	}
-	if a.chatBusyLocked(chatKey) {
+	slot := a.slotLocked(chatKey)
+	slot.idleTimer = nil
+	if a.root.Err() != nil || slot.gen != gen || slot.busy() {
 		return
 	}
 	a.startRunLocked(chatKey, false, func(ctx context.Context, runGen int) {
@@ -324,13 +280,11 @@ func (a *app) runIdleConsolidationTurn(ctx context.Context, chatKey string, chat
 func (a *app) fullThreadSnapshot(chatKey string, gen int) (agent.Thread, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.gen[chatKey] != gen {
+	if a.slotLocked(chatKey).gen != gen {
 		return agent.Thread{}, false
 	}
 	t := a.state.Thread(chatKey)
-	msgs := make([]agent.Message, len(t.Msgs))
-	copy(msgs, t.Msgs)
-	t.Msgs = msgs
+	t.Msgs = slices.Clone(t.Msgs)
 	return t, true
 }
 
@@ -442,7 +396,7 @@ func (a *app) runSystemTurn(ctx context.Context, st systemTurn) bool {
 func (a *app) snapshotThread(chatKey string, gen int, now time.Time) (agent.Thread, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.gen[chatKey] != gen {
+	if a.slotLocked(chatKey).gen != gen {
 		return agent.Thread{}, false
 	}
 	t := a.state.Thread(chatKey)
@@ -486,7 +440,7 @@ func msgWithinAge(m agent.Message, cutoff time.Time) bool {
 func (a *app) commitSystemTurn(chatKey string, gen int, marker agent.Message, outcome agent.TurnOutcome) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.gen[chatKey] != gen {
+	if a.slotLocked(chatKey).gen != gen {
 		return false
 	}
 	thread := a.state.Thread(chatKey)
@@ -497,165 +451,6 @@ func (a *app) commitSystemTurn(chatKey string, gen int, marker agent.Message, ou
 		slog.Error("save state", "err", err.Error())
 	}
 	return true
-}
-
-// --- Nightly digest & daily backups ---
-
-type chatDigest struct {
-	key   string
-	lines []string
-}
-
-func digestThreads(threads map[string]agent.Thread, now time.Time) string {
-	cutoff := now.Add(-nightlyDigestMaxAge)
-	sections := collectDigestSections(threads, cutoff)
-	if len(sections) == 0 {
-		return ""
-	}
-	const header = "\n\nRecent messages from every chat:"
-	var b strings.Builder
-	wrote := false
-	remaining := maxDigestBytes - len(header)
-	for i, sec := range sections {
-		share := remaining / (len(sections) - i)
-		secHeader := "\n\nChat " + sec.key + "\n"
-		body := joinNewestLines(sec.lines, share-len(secHeader))
-		if body == "" {
-			continue
-		}
-		if !wrote {
-			b.WriteString(header)
-			wrote = true
-		}
-		b.WriteString(secHeader)
-		b.WriteString(body)
-		remaining -= len(secHeader) + len(body)
-	}
-	return b.String()
-}
-
-func collectDigestSections(threads map[string]agent.Thread, cutoff time.Time) []chatDigest {
-	keys := sortedThreadKeys(threads)
-	out := make([]chatDigest, 0, len(keys))
-	for _, key := range keys {
-		if lines := threadDigestLines(threads[key].Msgs, cutoff); len(lines) > 0 {
-			out = append(out, chatDigest{key: key, lines: lines})
-		}
-	}
-	return out
-}
-
-func joinNewestLines(lines []string, budget int) string {
-	if budget <= 0 || len(lines) == 0 {
-		return ""
-	}
-	start := len(lines)
-	used := 0
-	for i := len(lines) - 1; i >= 0; i-- {
-		need := len(lines[i]) + 1
-		if used+need > budget {
-			break
-		}
-		used += need
-		start = i
-	}
-	if start == len(lines) {
-		return ""
-	}
-	var b strings.Builder
-	for _, line := range lines[start:] {
-		b.WriteString(line)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func sortedThreadKeys(threads map[string]agent.Thread) []string {
-	keys := make([]string, 0, len(threads))
-	for k := range threads {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func threadDigestLines(msgs []agent.Message, cutoff time.Time) []string {
-	var lines []string
-	for _, m := range recentDigestMsgs(filterUnansweredHeartbeats(msgs), cutoff) {
-		if line, ok := digestLine(m); ok {
-			lines = append(lines, line)
-		}
-	}
-	if len(lines) > maxDigestLinesPerLog {
-		return lines[len(lines)-maxDigestLinesPerLog:]
-	}
-	return lines
-}
-
-// recentDigestMsgs keeps only turns whose user message is within cutoff (or
-// has no timestamp), so assistant replies inherit their user turn's age and
-// month-old messages are never re-ingested into the nightly pass.
-func recentDigestMsgs(msgs []agent.Message, cutoff time.Time) []agent.Message {
-	out := make([]agent.Message, 0, len(msgs))
-	inWindow := false
-	for _, m := range msgs {
-		if m.Role == agent.RoleUser {
-			inWindow = userMsgWithinCutoff(m, cutoff)
-		}
-		if inWindow {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func userMsgWithinCutoff(m agent.Message, cutoff time.Time) bool {
-	if m.Time == "" {
-		return true
-	}
-	t, err := time.Parse(time.RFC3339, m.Time)
-	return err == nil && !t.Before(cutoff)
-}
-
-func digestLine(m agent.Message) (string, bool) {
-	if m.Role != agent.RoleUser && m.Role != agent.RoleAssistant {
-		return "", false
-	}
-	if m.Role == agent.RoleAssistant && len(m.ToolCalls) > 0 && strings.TrimSpace(m.Content) == "" {
-		return "", false
-	}
-	line := strings.TrimSpace(agent.MsgToTranscriptLine(m))
-	return line, line != ""
-}
-
-func isHeartbeatMarker(m agent.Message) bool {
-	return m.Role == agent.RoleUser && m.Sender == agent.SenderSystem && strings.HasPrefix(m.Content, "[Heartbeat check-in]")
-}
-
-func isHumanMessage(m agent.Message) bool {
-	return m.Role == agent.RoleUser && m.Sender != agent.SenderSystem
-}
-
-// filterUnansweredHeartbeats removes spoken heartbeat turns that received no
-// human reply after them, preventing the nightly pass from self-feeding.
-func filterUnansweredHeartbeats(msgs []agent.Message) []agent.Message {
-	out := make([]agent.Message, 0, len(msgs))
-	for i := 0; i < len(msgs); {
-		if !isHeartbeatMarker(msgs[i]) {
-			out = append(out, msgs[i])
-			i++
-			continue
-		}
-		end := i + 1
-		for end < len(msgs) && msgs[end].Role != agent.RoleUser {
-			end++
-		}
-		if end < len(msgs) && isHumanMessage(msgs[end]) {
-			out = append(out, msgs[i:end]...)
-		}
-		i = end
-	}
-	return out
 }
 
 func (a *app) runBackupLoop(ctx context.Context) {
@@ -687,12 +482,4 @@ func (a *app) backupStandingAt(now time.Time) {
 	if mWrote {
 		slog.Info("backed up MEMORY.md")
 	}
-}
-
-func loadOptionalText(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return string(b)
 }

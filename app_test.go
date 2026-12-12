@@ -154,15 +154,6 @@ func waitForSignal(t *testing.T, ch <-chan struct{}) {
 
 func testApp(t *testing.T, llm agent.Completer, groupID int64) (*app, *mockBot, workspace.Layout) {
 	t.Helper()
-	prevDelay := idleConsolidateDelay
-	prevBatch := inboundBatchDelay
-	idleConsolidateDelay = 0
-	inboundBatchDelay = 0
-	t.Cleanup(func() {
-		idleConsolidateDelay = prevDelay
-		inboundBatchDelay = prevBatch
-	})
-
 	layout := workspace.NewLayout(t.TempDir())
 	require.NoError(t, layout.EnsureDirs())
 	ws := workspace.New(layout)
@@ -187,6 +178,8 @@ func testApp(t *testing.T, llm agent.Completer, groupID int64) (*app, *mockBot, 
 		PrimaryUser: 7,
 		State:       state,
 		Root:        ctx,
+		IdleDelay:   -1,
+		BatchDelay:  -1,
 	})
 	return a, bot, layout
 }
@@ -434,7 +427,7 @@ func TestIdleConsolidationFiresAfterSilenceOnWarmTranscript(t *testing.T) {
 		Return(toolResp("c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: milk\n","new_text":"Done: milk\n"}`), nil).Once()
 
 	a, bot, layout := testApp(t, llm, 0)
-	idleConsolidateDelay = 20 * time.Millisecond
+	a.idleDelay = 20 * time.Millisecond
 	require.NoError(t, os.WriteFile(layout.MemoryMD, []byte("Open: milk\n"), 0o600))
 	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
 	bot.On("SendReply", int64(7), "Got it.", 1).Return(nil).Once()
@@ -456,7 +449,7 @@ func TestInboundBurstCoalescesIntoSingleTurn(t *testing.T) {
 	llm.On("ChatCompletion", mock.Anything, reqContaining("spring onions")).Return(textResp("Added both."), nil).Once()
 
 	a, bot, _ := testApp(t, llm, 0)
-	inboundBatchDelay = 25 * time.Millisecond
+	a.batchDelay = 25 * time.Millisecond
 	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
 	bot.On("SendReply", int64(7), "Added both.", 2).Return(nil).Once()
 
@@ -474,4 +467,37 @@ func TestInboundBurstCoalescesIntoSingleTurn(t *testing.T) {
 		}
 	}
 	require.Equal(t, 2, sawBoth)
+}
+
+func TestCancelClearsBufferedBatchAndBlocksHeartbeat(t *testing.T) {
+	llm := newMockLLM(t)
+	a, bot, _ := testApp(t, llm, 0)
+	a.batchDelay = 200 * time.Millisecond
+	bot.On("SendMessage", int64(7), "Cancelled.").Return(nil).Once()
+
+	a.acceptUpdate(userMsgUpdate(1, 7, 7, "private", "nevermind"))
+	// A scheduled heartbeat firing during the batch window must see the chat as busy.
+	loc := agent.LoadTimezone()
+	a.checkHeartbeatAt(time.Date(2026, time.December, 12, 12, 0, 0, 0, loc))
+	a.acceptUpdate(userMsgUpdate(2, 7, 7, "private", "/cancel"))
+	a.wg.Wait()
+
+	require.Equal(t, 0, llm.calls())
+}
+
+func TestHeartbeatRetryCooldownPreventsStorm(t *testing.T) {
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(nil, errors.New("upstream 503")).Once()
+
+	a, _, _ := testApp(t, llm, 0)
+	loc := agent.LoadTimezone()
+	t0 := time.Date(2026, time.December, 12, 12, 0, 0, 0, loc)
+	a.checkHeartbeatAt(t0)
+	a.wg.Wait()
+	// Immediate retries inside the 10-minute cooldown must be suppressed.
+	a.checkHeartbeatAt(t0.Add(time.Minute))
+	a.checkHeartbeatAt(t0.Add(5 * time.Minute))
+	a.wg.Wait()
+
+	require.Equal(t, 1, llm.calls())
 }

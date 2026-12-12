@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -17,44 +16,6 @@ import (
 	"github.com/Preetam/chandra/internal/workspace"
 	"github.com/Preetam/chandra/openrouter"
 )
-
-type envConfig struct {
-	BotToken    string
-	APIKey      string
-	Model       string
-	Provider    *openrouter.ProviderConfig
-	Allowed     map[int64]struct{}
-	PrimaryUser int64
-	GroupID     int64
-}
-
-func loadEnvConfig() (envConfig, error) {
-	cfg := envConfig{
-		BotToken: os.Getenv("TELEGRAM_BOT_TOKEN"),
-		APIKey:   os.Getenv("OPENROUTER_API_KEY"),
-		Model:    os.Getenv("OPENROUTER_MODEL"),
-		Provider: parseProviderConfig(os.Getenv("OPENROUTER_PROVIDER_ORDER")),
-	}
-	if cfg.BotToken == "" {
-		return envConfig{}, errors.New("TELEGRAM_BOT_TOKEN is required")
-	}
-	if cfg.APIKey == "" {
-		return envConfig{}, errors.New("OPENROUTER_API_KEY is required")
-	}
-	if cfg.Model == "" {
-		cfg.Model = agent.DefaultModel
-	}
-	allowedRaw := os.Getenv("TELEGRAM_USER_ID")
-	var err error
-	if cfg.Allowed, err = parseUserIDs(allowedRaw); err != nil {
-		return envConfig{}, fmt.Errorf("TELEGRAM_USER_ID: %w", err)
-	}
-	cfg.PrimaryUser = firstUserID(allowedRaw)
-	if cfg.GroupID, err = parseGroupID(os.Getenv("TELEGRAM_GROUP_ID")); err != nil {
-		return envConfig{}, fmt.Errorf("TELEGRAM_GROUP_ID: %w", err)
-	}
-	return cfg, nil
-}
 
 func run() error {
 	cfg, err := loadEnvConfig()

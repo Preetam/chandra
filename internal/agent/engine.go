@@ -104,7 +104,7 @@ func (e *Engine) buildRequest(sysPrompt, memory string, notes []string, prior, t
 
 func (e *Engine) finishTurn(resp *openrouter.ChatCompletionResponse, choice openrouter.Choice, round int, turnMsgs []Message, outcome TurnOutcome) TurnOutcome {
 	stored, reply := cleanAssistantReply(choice.Message.Content)
-	logCompletion("stop", round, e.Model, resp, len(reply), len(choice.Message.Reasoning), 0, choice.FinishReason)
+	e.logCompletion("stop", round, resp, choice.Message, len(reply), choice.FinishReason)
 	if stored != "" && !IsNoResponse(stored) {
 		turnMsgs = append(turnMsgs, Message{Role: RoleAssistant, Content: stored})
 	}
@@ -115,7 +115,7 @@ func (e *Engine) finishTurn(resp *openrouter.ChatCompletionResponse, choice open
 
 func (e *Engine) executeToolRound(ctx context.Context, round int, resp *openrouter.ChatCompletionResponse, msg openrouter.Message, calls []openrouter.ToolCall, outcome *TurnOutcome) ([]Message, bool) {
 	assignMissingCallIDs(calls, round)
-	logCompletion("tool_calls", round, e.Model, resp, 0, len(msg.Reasoning), len(calls), "tool_calls")
+	e.logCompletion("tool_calls", round, resp, msg, 0, "tool_calls")
 
 	out := make([]Message, 0, 1+len(calls))
 	out = append(out, Message{
@@ -137,15 +137,15 @@ func (e *Engine) executeToolRound(ctx context.Context, round int, resp *openrout
 	return out, stopped
 }
 
-func logCompletion(kind string, round int, model string, resp *openrouter.ChatCompletionResponse, contentLen, reasoningLen, toolCount int, finish string) {
+func (e *Engine) logCompletion(kind string, round int, resp *openrouter.ChatCompletionResponse, msg openrouter.Message, contentLen int, finish string) {
 	attrs := []any{
 		"role", RoleAssistant,
 		"kind", kind,
 		"round", round,
-		"model", model,
+		"model", e.Model,
 		"content_len", contentLen,
-		"reasoning_len", reasoningLen,
-		"tool_call_count", toolCount,
+		"reasoning_len", len(msg.Reasoning),
+		"tool_call_count", len(msg.ToolCalls),
 		"finish_reason", finish,
 	}
 	if resp != nil {

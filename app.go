@@ -2,12 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,19 +15,12 @@ import (
 )
 
 const (
-	maxQueuedPerChat = 4
-	replyQuoteRunes  = 240
-	shutdownWait     = 8 * time.Second
+	maxQueuedPerChat            = 4
+	replyQuoteRunes             = 240
+	shutdownWait                = 8 * time.Second
+	defaultIdleConsolidateDelay = 4 * time.Minute
+	defaultInboundBatchDelay    = 1500 * time.Millisecond
 )
-
-// idleConsolidateDelay is how long a chat must stay quiet before running
-// warm-cache post-chat memory consolidation. Tests shorten it.
-var idleConsolidateDelay = 4 * time.Minute
-
-// inboundBatchDelay coalesces rapid-fire messages and multi-photo albums into
-// one turn so Chandra never contradicts itself across two back-to-back replies.
-// Tests shorten or zero it.
-var inboundBatchDelay = 1500 * time.Millisecond
 
 const helpText = `Send a message, a photo, or a voice note. I can answer, use tools, and send files back.
 
@@ -42,25 +30,73 @@ const helpText = `Send a message, a photo, or a voice note. I can answer, use to
 /heartbeat runs a heartbeat check on demand
 /memory runs a deep memory update now`
 
-var (
-	errImageTooLarge = errors.New("image is too large")
-	errPhotoTooLarge = errors.New("photo is too large")
-	errFileTooLarge  = errors.New("file is too large")
-	errUnheard       = errors.New("voice note was not heard")
-)
-
-// transcriber converts Telegram voice notes into text.
-type transcriber interface {
-	Transcribe(ctx context.Context, audio []byte, format string) (string, error)
-}
-
 type chatRun struct {
 	cancel      context.CancelFunc
 	gen         int
 	preemptible bool
 }
 
-// appConfig groups dependencies required to construct an app.
+// chatSlot holds all per-chat runtime coordination state under app.mu so
+// cancellation, reset, batching, and idle consolidation cannot drift out of sync.
+type chatSlot struct {
+	gen        int
+	run        *chatRun
+	queue      []telegram.Update
+	pending    []telegram.Update
+	batchTimer *time.Timer
+	batchSeq   int
+	idleTimer  *time.Timer
+}
+
+func (s *chatSlot) busy() bool {
+	return s.run != nil || len(s.pending) > 0
+}
+
+func (s *chatSlot) stopIdleTimer() {
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (s *chatSlot) stopBatchTimer() {
+	if s.batchTimer != nil {
+		s.batchTimer.Stop()
+		s.batchTimer = nil
+	}
+}
+
+func (s *chatSlot) clearPending() bool {
+	s.stopBatchTimer()
+	s.batchSeq++
+	had := len(s.pending) > 0
+	s.pending = nil
+	return had
+}
+
+func (s *chatSlot) cancel() (wasBusy, hadPending bool) {
+	hadPending = s.clearPending()
+	if s.run != nil {
+		s.run.cancel()
+		wasBusy = true
+	}
+	s.queue = nil
+	return wasBusy, hadPending
+}
+
+func (s *chatSlot) reset() {
+	s.gen++
+	s.stopIdleTimer()
+	s.clearPending()
+	if s.run != nil {
+		s.run.cancel()
+		s.run = nil
+	}
+	s.queue = nil
+}
+
+// appConfig groups dependencies required to construct an app. Zero durations
+// for IdleDelay or BatchDelay select defaults; negative values disable them.
 type appConfig struct {
 	Bot         telegram.Messenger
 	LLM         agent.Completer
@@ -74,6 +110,8 @@ type appConfig struct {
 	PrimaryUser int64
 	State       *agent.State
 	Root        context.Context
+	IdleDelay   time.Duration
+	BatchDelay  time.Duration
 }
 
 // app coordinates Telegram updates, per-chat serialization, inbound media
@@ -93,19 +131,14 @@ type app struct {
 	root                 context.Context
 	engine               *agent.Engine
 	speech               transcriber
+	idleDelay            time.Duration
+	batchDelay           time.Duration
 	tidyRunning          bool
 	lastReminderAt       time.Time
 	lastHeartbeatAttempt time.Time
 	lastTidyAttempt      time.Time
-
-	runs           map[string]*chatRun
-	queues         map[string][]telegram.Update
-	gen            map[string]int
-	idleTimers     map[string]*time.Timer
-	batchTimers    map[string]*time.Timer
-	batchSeq       map[string]int
-	pendingBatches map[string][]telegram.Update
-	wg             sync.WaitGroup
+	chats                map[string]*chatSlot
+	wg                   sync.WaitGroup
 }
 
 func newApp(cfg appConfig) *app {
@@ -113,26 +146,21 @@ func newApp(cfg appConfig) *app {
 	if ws == nil {
 		ws = workspace.New(cfg.Layout)
 	}
-	primaryChat := resolvePrimaryChat(cfg.GroupID, cfg.PrimaryUser, cfg.Allowed)
 	a := &app{
-		bot:            cfg.Bot,
-		llm:            cfg.LLM,
-		model:          cfg.Model,
-		layout:         cfg.Layout,
-		workspace:      ws,
-		registry:       cfg.Registry,
-		allowed:        cfg.Allowed,
-		groupID:        cfg.GroupID,
-		primaryChatID:  primaryChat,
-		state:          cfg.State,
-		root:           cfg.Root,
-		runs:           map[string]*chatRun{},
-		queues:         map[string][]telegram.Update{},
-		gen:            map[string]int{},
-		idleTimers:     map[string]*time.Timer{},
-		batchTimers:    map[string]*time.Timer{},
-		batchSeq:       map[string]int{},
-		pendingBatches: map[string][]telegram.Update{},
+		bot:           cfg.Bot,
+		llm:           cfg.LLM,
+		model:         cfg.Model,
+		layout:        cfg.Layout,
+		workspace:     ws,
+		registry:      cfg.Registry,
+		allowed:       cfg.Allowed,
+		groupID:       cfg.GroupID,
+		primaryChatID: resolvePrimaryChat(cfg.GroupID, cfg.PrimaryUser, cfg.Allowed),
+		state:         cfg.State,
+		root:          cfg.Root,
+		idleDelay:     resolveDelay(cfg.IdleDelay, defaultIdleConsolidateDelay),
+		batchDelay:    resolveDelay(cfg.BatchDelay, defaultInboundBatchDelay),
+		chats:         map[string]*chatSlot{},
 		engine: &agent.Engine{
 			Client:    cfg.LLM,
 			Model:     cfg.Model,
@@ -145,6 +173,16 @@ func newApp(cfg appConfig) *app {
 		a.speech = t
 	}
 	return a
+}
+
+func resolveDelay(v, fallback time.Duration) time.Duration {
+	if v < 0 {
+		return 0
+	}
+	if v == 0 {
+		return fallback
+	}
+	return v
 }
 
 func resolvePrimaryChat(groupID, primaryUser int64, allowed map[int64]struct{}) int64 {
@@ -173,6 +211,15 @@ func loadState(path string) (*agent.State, error) {
 	return s, nil
 }
 
+func (a *app) slotLocked(chatKey string) *chatSlot {
+	s, ok := a.chats[chatKey]
+	if !ok {
+		s = &chatSlot{}
+		a.chats[chatKey] = s
+	}
+	return s
+}
+
 func (a *app) saveStateLocked() error {
 	return workspace.SaveJSON(a.layout.State, a.state)
 }
@@ -186,13 +233,19 @@ func (a *app) offset() int64 {
 func (a *app) busyCount() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.runs)
+	n := 0
+	for _, s := range a.chats {
+		if s.run != nil {
+			n++
+		}
+	}
+	return n
 }
 
 func (a *app) stillCurrent(chatKey string, gen int) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.gen[chatKey] == gen
+	return a.slotLocked(chatKey).gen == gen
 }
 
 func (a *app) acceptUpdate(u telegram.Update) {
@@ -267,42 +320,42 @@ func (a *app) cancelReplyLocked(chatKey string) string {
 }
 
 func (a *app) enqueueOrLaunchLocked(chatKey string, u telegram.Update) (int64, string) {
-	a.stopIdleTimerLocked(chatKey)
-	if run, busy := a.runs[chatKey]; busy {
-		if run.preemptible {
-			run.cancel()
+	slot := a.slotLocked(chatKey)
+	slot.stopIdleTimer()
+	if slot.run != nil {
+		if slot.run.preemptible {
+			slot.run.cancel()
 		}
-		q := a.queues[chatKey]
-		if len(q) >= maxQueuedPerChat {
+		if len(slot.queue) >= maxQueuedPerChat {
 			return u.Message.Chat.ID, "Still working on an earlier message, and the queue is full. Send /cancel to stop it."
 		}
-		a.queues[chatKey] = append(q, u)
+		slot.queue = append(slot.queue, u)
 		return 0, ""
 	}
-	if inboundBatchDelay > 0 && telegram.Command(telegram.Text(u.Message)) == "" {
-		a.bufferInboundLocked(chatKey, u)
+	if a.batchDelay > 0 && telegram.Command(telegram.Text(u.Message)) == "" {
+		a.bufferInboundLocked(chatKey, slot, u)
 		return 0, ""
 	}
-	a.flushBatchOrLaunchLocked(chatKey, u)
+	a.flushBatchOrLaunchLocked(chatKey, slot, u)
 	return 0, ""
 }
 
-func (a *app) bufferInboundLocked(chatKey string, u telegram.Update) {
-	a.pendingBatches[chatKey] = append(a.pendingBatches[chatKey], u)
-	a.stopBatchTimerLocked(chatKey)
-	a.batchSeq[chatKey]++
-	gen, seq := a.gen[chatKey], a.batchSeq[chatKey]
-	a.batchTimers[chatKey] = time.AfterFunc(inboundBatchDelay, func() {
+func (a *app) bufferInboundLocked(chatKey string, slot *chatSlot, u telegram.Update) {
+	slot.pending = append(slot.pending, u)
+	slot.stopBatchTimer()
+	slot.batchSeq++
+	gen, seq := slot.gen, slot.batchSeq
+	slot.batchTimer = time.AfterFunc(a.batchDelay, func() {
 		a.flushInboundBatch(chatKey, gen, seq)
 	})
 }
 
-func (a *app) flushBatchOrLaunchLocked(chatKey string, u telegram.Update) {
-	a.stopBatchTimerLocked(chatKey)
-	a.batchSeq[chatKey]++
-	if prior := a.pendingBatches[chatKey]; len(prior) > 0 {
-		delete(a.pendingBatches, chatKey)
-		a.queues[chatKey] = append(a.queues[chatKey], u)
+func (a *app) flushBatchOrLaunchLocked(chatKey string, slot *chatSlot, u telegram.Update) {
+	slot.stopBatchTimer()
+	slot.batchSeq++
+	if prior := slot.pending; len(prior) > 0 {
+		slot.pending = nil
+		slot.queue = append(slot.queue, u)
 		a.launchUserBatchLocked(chatKey, prior)
 		return
 	}
@@ -313,38 +366,25 @@ func (a *app) flushInboundBatch(chatKey string, gen, seq int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.batchSeq[chatKey] != seq {
+	slot := a.slotLocked(chatKey)
+	if slot.batchSeq != seq {
 		return
 	}
-	delete(a.batchTimers, chatKey)
-	if a.root.Err() != nil || a.gen[chatKey] != gen {
-		delete(a.pendingBatches, chatKey)
+	slot.batchTimer = nil
+	if a.root.Err() != nil || slot.gen != gen {
+		slot.pending = nil
 		return
 	}
-	batch := a.pendingBatches[chatKey]
-	delete(a.pendingBatches, chatKey)
+	batch := slot.pending
+	slot.pending = nil
 	if len(batch) == 0 {
 		return
 	}
-	if _, busy := a.runs[chatKey]; busy {
-		a.queues[chatKey] = append(a.queues[chatKey], batch...)
+	if slot.run != nil {
+		slot.queue = append(slot.queue, batch...)
 		return
 	}
 	a.launchUserBatchLocked(chatKey, batch)
-}
-
-func (a *app) chatBusyLocked(chatKey string) bool {
-	if _, busy := a.runs[chatKey]; busy {
-		return true
-	}
-	return len(a.pendingBatches[chatKey]) > 0
-}
-
-func (a *app) stopBatchTimerLocked(chatKey string) {
-	if t, ok := a.batchTimers[chatKey]; ok {
-		t.Stop()
-		delete(a.batchTimers, chatKey)
-	}
 }
 
 func (a *app) allowedMessage(msg *telegram.Message) bool {
@@ -378,17 +418,7 @@ func logRejectedUpdate(msg *telegram.Message) {
 }
 
 func (a *app) cancelChatLocked(chatKey string) (wasBusy, hadPending bool) {
-	a.stopBatchTimerLocked(chatKey)
-	a.batchSeq[chatKey]++
-	if len(a.pendingBatches[chatKey]) > 0 {
-		delete(a.pendingBatches, chatKey)
-		hadPending = true
-	}
-	if run, busy := a.runs[chatKey]; busy {
-		run.cancel()
-		wasBusy = true
-	}
-	delete(a.queues, chatKey)
+	wasBusy, hadPending = a.slotLocked(chatKey).cancel()
 	if a.state.Threads != nil {
 		thread := a.state.Threads[chatKey]
 		if thread.Pending != nil {
@@ -402,15 +432,7 @@ func (a *app) cancelChatLocked(chatKey string) (wasBusy, hadPending bool) {
 }
 
 func (a *app) resetChatLocked(chatKey string) {
-	a.gen[chatKey]++
-	a.stopIdleTimerLocked(chatKey)
-	a.stopBatchTimerLocked(chatKey)
-	delete(a.pendingBatches, chatKey)
-	if run, ok := a.runs[chatKey]; ok {
-		run.cancel()
-		delete(a.runs, chatKey)
-	}
-	delete(a.queues, chatKey)
+	a.slotLocked(chatKey).reset()
 	if a.state.Threads == nil {
 		a.state.Threads = map[string]agent.Thread{}
 	}
@@ -418,17 +440,11 @@ func (a *app) resetChatLocked(chatKey string) {
 	_ = a.saveStateLocked()
 }
 
-func (a *app) stopIdleTimerLocked(chatKey string) {
-	if t, ok := a.idleTimers[chatKey]; ok {
-		t.Stop()
-		delete(a.idleTimers, chatKey)
-	}
-}
-
 func (a *app) startRunLocked(chatKey string, preemptible bool, fn func(ctx context.Context, gen int)) {
 	ctx, cancel := context.WithCancel(a.root)
-	gen := a.gen[chatKey]
-	a.runs[chatKey] = &chatRun{cancel: cancel, gen: gen, preemptible: preemptible}
+	slot := a.slotLocked(chatKey)
+	gen := slot.gen
+	slot.run = &chatRun{cancel: cancel, gen: gen, preemptible: preemptible}
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -441,23 +457,15 @@ func (a *app) startRunLocked(chatKey string, preemptible bool, fn func(ctx conte
 func (a *app) finishRunAndDrain(chatKey string, gen int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if cur, ok := a.runs[chatKey]; ok && cur.gen == gen {
-		delete(a.runs, chatKey)
+	slot := a.slotLocked(chatKey)
+	if slot.run != nil && slot.run.gen == gen {
+		slot.run = nil
 	}
-	if a.gen[chatKey] != gen {
+	if slot.gen != gen || len(slot.queue) == 0 {
 		return
 	}
-	q := a.queues[chatKey]
-	if len(q) == 0 {
-		delete(a.queues, chatKey)
-		return
-	}
-	batch, rest := takeNextBatch(q)
-	if len(rest) == 0 {
-		delete(a.queues, chatKey)
-	} else {
-		a.queues[chatKey] = rest
-	}
+	batch, rest := takeNextBatch(slot.queue)
+	slot.queue = rest
 	a.launchUserBatchLocked(chatKey, batch)
 }
 
@@ -480,433 +488,11 @@ func (a *app) launchUserBatchLocked(chatKey string, batch []telegram.Update) {
 	})
 }
 
-func (a *app) runUserBatchTurn(ctx context.Context, chatKey string, gen int, batch []telegram.Update) {
-	last := batch[len(batch)-1]
-	chatID := last.Message.Chat.ID
-	typingCtx, stopTyping := context.WithCancel(ctx)
-	defer stopTyping()
-	go telegram.RunTypingLoop(typingCtx, a.bot, chatID)
-
-	if len(batch) == 1 && a.handleQueuedCommand(ctx, chatKey, gen, batch[0]) {
-		return
-	}
-	msgs, ok := a.ingestBatch(ctx, chatID, batch)
-	if !ok || !a.stillCurrent(chatKey, gen) {
-		return
-	}
-	snapshot, ok, saveErr := a.recordUserMessages(chatKey, gen, msgs)
-	if saveErr != nil {
-		_ = a.bot.SendMessage(chatID, telegram.SafeError(saveErr))
-		return
-	}
-	if !ok {
-		return
-	}
-	a.executeAndDeliverUserTurn(ctx, chatKey, gen, last.Message, snapshot, len(msgs))
-}
-
-func (a *app) ingestBatch(ctx context.Context, chatID int64, batch []telegram.Update) ([]agent.Message, bool) {
-	msgs := make([]agent.Message, 0, len(batch))
-	for _, u := range batch {
-		in, err := a.ingestInbound(ctx, u.Message)
-		if err != nil {
-			a.sendInboundError(chatID, err)
-			continue
-		}
-		if strings.TrimSpace(in.Text) == "" && in.File.Rel == "" {
-			continue
-		}
-		msgs = append(msgs, buildUserMsg(u.Message, in))
-	}
-	return msgs, len(msgs) > 0
-}
-
-func (a *app) handleQueuedCommand(ctx context.Context, chatKey string, gen int, u telegram.Update) bool {
-	switch telegram.Command(telegram.Text(u.Message)) {
-	case "start", "help":
-		if a.stillCurrent(chatKey, gen) {
-			_ = a.bot.SendMessage(u.Message.Chat.ID, helpText)
-		}
-		return true
-	case "confirm":
-		a.runConfirm(ctx, chatKey, gen, u)
-		return true
-	case "heartbeat":
-		a.runManualHeartbeat(ctx, chatKey, gen, u)
-		return true
-	default:
-		return false
-	}
-}
-
-func (a *app) sendInboundError(chatID int64, err error) {
-	switch {
-	case errors.Is(err, context.Canceled):
-		_ = a.bot.SendMessage(chatID, "Cancelled.")
-	case errors.Is(err, errImageTooLarge):
-		_ = a.bot.SendMessage(chatID, "That image is too large. Send it as a photo instead of a file.")
-	case errors.Is(err, errPhotoTooLarge):
-		_ = a.bot.SendMessage(chatID, "That photo is too large for me to view.")
-	case errors.Is(err, errFileTooLarge):
-		_ = a.bot.SendMessage(chatID, "That file is too large.")
-	case errors.Is(err, errUnheard):
-		_ = a.bot.SendMessage(chatID, "I couldn't hear that voice note.")
-	default:
-		slog.Error("save attachment", "err", err.Error())
-		_ = a.bot.SendMessage(chatID, "I couldn't save that file.")
-	}
-}
-
-func (a *app) recordUserMessages(chatKey string, gen int, msgs []agent.Message) (agent.Thread, bool, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	if a.gen[chatKey] != gen {
-		return agent.Thread{}, false, nil
-	}
-	thread := a.state.Thread(chatKey)
-	thread.Pending = nil
-	thread.Msgs = appendAndCap(thread.Msgs, msgs...)
-	a.state.Threads[chatKey] = thread
-	if err := a.saveStateLocked(); err != nil {
-		slog.Error("save state", "err", err.Error())
-		return agent.Thread{}, false, err
-	}
-	thread.Msgs = slices.Clone(thread.Msgs)
-	return thread, true, nil
-}
-
-func (a *app) executeAndDeliverUserTurn(ctx context.Context, chatKey string, gen int, msg *telegram.Message, snapshot agent.Thread, batchSize int) {
-	turnCtx, cancel := context.WithTimeout(ctx, agent.TurnTimeout)
-	defer cancel()
-
-	a.compactIfNeeded(turnCtx, &snapshot)
-	env := agent.InboundEnvelope{
-		Timestamp: time.Unix(msg.Date, 0),
-		ChatID:    msg.Chat.ID,
-		MessageID: msg.MessageID,
-		Sender:    telegram.SenderLabel(msg),
-		Channel:   "telegram",
-	}
-	engine := *a.engine
-	engine.BatchSize = batchSize
-	outcome, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory())
-	if err != nil || ctx.Err() != nil {
-		outcome.Pending = nil
-	}
-	if !a.persistTurnOutcome(chatKey, gen, snapshot, outcome, err == nil && ctx.Err() == nil) {
-		return
-	}
-	if err != nil {
-		a.sendModelError(ctx, msg.Chat.ID, err)
-		return
-	}
-	a.deliver(ctx, msg.Chat.ID, msg.MessageID, outcome.Reply, outcome.Outbound)
-	a.scheduleIdleConsolidation(chatKey, msg.Chat.ID, gen)
-}
-
-func (a *app) compactIfNeeded(ctx context.Context, thread *agent.Thread) {
-	if agent.EstimateTokens(*thread) > agent.ToolCompressThreshold {
-		if err := agent.CompressToolRounds(ctx, a.llm, a.model, thread); err != nil {
-			logModelErr(err)
-		}
-	}
-	if agent.EstimateTokens(*thread) > agent.TokenThreshold {
-		if err := agent.SummarizeThread(ctx, a.llm, a.model, thread); err != nil {
-			logModelErr(err)
-		}
-	}
-}
-
-func (a *app) persistTurnOutcome(chatKey string, gen int, snapshot agent.Thread, outcome agent.TurnOutcome, ok bool) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.gen[chatKey] != gen {
-		return false
-	}
-	if ok {
-		snapshot.Msgs = appendAndCap(snapshot.Msgs, outcome.Persisted...)
-	}
-	snapshot.Pending = outcome.Pending
-	a.state.Threads[chatKey] = snapshot
-	if err := a.saveStateLocked(); err != nil {
-		slog.Error("save state", "err", err.Error())
-	}
-	return true
-}
-
-func (a *app) sendModelError(ctx context.Context, chatID int64, err error) {
-	if errors.Is(err, context.Canceled) {
-		if ctx.Err() != nil && a.root.Err() == nil {
-			_ = a.bot.SendMessage(chatID, "Cancelled.")
-		}
-		return
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		_ = a.bot.SendMessage(chatID, "That took too long. Try again, or /reset if the conversation is too long.")
-		return
-	}
-	logModelErr(err)
-	_ = a.bot.SendMessage(chatID, telegram.SafeError(err))
-}
-
-func (a *app) runConfirm(ctx context.Context, chatKey string, gen int, u telegram.Update) {
-	chatID := u.Message.Chat.ID
-	pending, ok := a.takePending(chatKey, gen)
-	if !ok {
-		if a.stillCurrent(chatKey, gen) {
-			_ = a.bot.SendMessage(chatID, "Nothing is waiting for confirmation.")
-		}
-		return
-	}
-	callCtx, cancel := context.WithTimeout(ctx, agent.ToolExecTimeout+time.Second)
-	defer cancel()
-	res, err := a.registry.Call(callCtx, pending.Name, pending.Args)
-	out := agent.TruncateToolResult(formatConfirmResult(res.Text, err))
-	if !a.commitConfirm(chatKey, gen, out) {
-		return
-	}
-	a.deliver(ctx, chatID, u.Message.MessageID, out, res.Outbound)
-}
-
-func (a *app) takePending(chatKey string, gen int) (*agent.PendingTool, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.gen[chatKey] != gen {
-		return nil, false
-	}
-	p := a.state.Thread(chatKey).Pending
-	return p, p != nil
-}
-
-func (a *app) commitConfirm(chatKey string, gen int, out string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.gen[chatKey] != gen {
-		return false
-	}
-	thread := a.state.Thread(chatKey)
-	thread.Msgs = appendAndCap(thread.Msgs, agent.Message{Role: agent.RoleAssistant, Content: out})
-	thread.Pending = nil
-	a.state.Threads[chatKey] = thread
-	_ = a.saveStateLocked()
-	return true
-}
-
-func formatConfirmResult(text string, err error) string {
-	if err == nil {
-		return text
-	}
-	switch {
-	case errors.Is(err, context.Canceled):
-		return "Cancelled."
-	case errors.Is(err, context.DeadlineExceeded):
-		return "Error: timed out"
-	default:
-		return "Error: " + agent.ClipToolErr(err)
-	}
-}
-
-func (a *app) deliver(ctx context.Context, chatID int64, replyTo int, text string, files []agent.OutboundFile) {
-	if ctx.Err() != nil {
-		return
-	}
-	if !telegram.IsNoResponse(text) {
-		if err := a.sendText(chatID, text, replyTo); err != nil {
-			slog.Error("send message", "chat_id", chatID, "err", err.Error())
-		}
-	}
-	for _, f := range files {
-		if err := a.sendOutboundFile(chatID, f); err != nil {
-			slog.Error("send file", "chat_id", chatID, "path", f.Path, "err", err.Error())
-			_ = a.bot.SendMessage(chatID, fmt.Sprintf("I couldn't send %s.", filepath.Base(f.Path)))
-		}
-	}
-}
-
-func (a *app) sendText(chatID int64, text string, replyTo int) error {
-	if replyTo != 0 {
-		return a.bot.SendReply(chatID, text, replyTo)
-	}
-	return a.bot.SendMessage(chatID, text)
-}
-
-func (a *app) sendOutboundFile(chatID int64, f agent.OutboundFile) error {
-	if f.Kind == "photo" {
-		return a.bot.SendPhoto(chatID, f.Path)
-	}
-	return a.bot.SendDocument(chatID, f.Path)
-}
-
-// --- Inbound media ingestion (cleanly dispatched by telegram.ClassifyAttachment) ---
-
-type savedFile struct {
-	Rel  string
-	Name string
-	MIME string
-	Size int64
-}
-
-type inboundInput struct {
-	Text  string
-	Voice bool
-	File  savedFile
-}
-
-func (a *app) ingestInbound(ctx context.Context, msg *telegram.Message) (inboundInput, error) {
-	caption := strings.TrimSpace(telegram.Text(msg))
-	att := telegram.ClassifyAttachment(msg, workspace.MaxImageBytes)
-	switch att.Kind {
-	case telegram.AttachmentNone:
-		return inboundInput{Text: caption}, nil
-	case telegram.AttachmentVoice:
-		text, err := a.transcribeVoice(ctx, msg.MessageID, att, caption)
-		return inboundInput{Text: text, Voice: true}, err
-	case telegram.AttachmentPhoto, telegram.AttachmentImageDoc:
-		saved, err := a.saveInboundFile(ctx, msg.MessageID, att, workspace.MaxImageBytes)
-		return inboundInput{Text: caption, File: saved}, err
-	default:
-		saved, err := a.saveInboundFile(ctx, msg.MessageID, att, workspace.MaxOutboundBytes)
-		return inboundInput{Text: caption, File: saved}, err
-	}
-}
-
-func (a *app) transcribeVoice(ctx context.Context, msgID int, att telegram.InboundAttachment, caption string) (string, error) {
-	if a.speech == nil {
-		return "", errUnheard
-	}
-	if att.Size > workspace.MaxOutboundBytes {
-		return "", errFileTooLarge
-	}
-	dest, err := a.downloadToInbox(ctx, msgID, att, workspace.MaxOutboundBytes)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = os.Remove(dest) }()
-
-	audio, err := os.ReadFile(dest)
-	if err != nil {
-		return "", err
-	}
-	transcript, err := a.speech.Transcribe(ctx, audio, "ogg")
-	if err != nil {
-		slog.Error("transcribe voice", "err", err.Error())
-		return "", errUnheard
-	}
-	transcript = strings.TrimSpace(transcript)
-	if transcript == "" {
-		return "", errUnheard
-	}
-	if caption == "" {
-		return transcript, nil
-	}
-	return caption + "\n" + transcript, nil
-}
-
-func (a *app) saveInboundFile(ctx context.Context, msgID int, att telegram.InboundAttachment, limit int64) (savedFile, error) {
-	if err := validateInboundSize(att, limit); err != nil {
-		return savedFile{}, err
-	}
-	dest, err := a.downloadToInbox(ctx, msgID, att, limit)
-	if err != nil {
-		return savedFile{}, mapDownloadSizeErr(att, err)
-	}
-	return buildSavedFile(dest, att), nil
-}
-
-func validateInboundSize(att telegram.InboundAttachment, limit int64) error {
-	if att.TooBig {
-		return errPhotoTooLarge
-	}
-	if att.Size > workspace.MaxOutboundBytes {
-		return errFileTooLarge
-	}
-	if att.Kind == telegram.AttachmentImageDoc && att.Size > limit {
-		return errImageTooLarge
-	}
-	return nil
-}
-
-func mapDownloadSizeErr(att telegram.InboundAttachment, err error) error {
-	if err.Error() != "file is too large" {
-		return err
-	}
-	switch att.Kind {
-	case telegram.AttachmentImageDoc:
-		return errImageTooLarge
-	case telegram.AttachmentPhoto:
-		return errPhotoTooLarge
-	default:
-		return errFileTooLarge
-	}
-}
-
-func (a *app) downloadToInbox(ctx context.Context, msgID int, att telegram.InboundAttachment, limit int64) (string, error) {
-	if err := a.layout.EnsureDirs(); err != nil {
-		return "", err
-	}
-	dest := filepath.Join(a.layout.Inbox, workspace.InboundName(msgID, att.Name))
-	if err := a.bot.DownloadFile(ctx, att.FileID, dest, limit); err != nil {
-		return "", err
-	}
-	return dest, nil
-}
-
-func buildSavedFile(dest string, att telegram.InboundAttachment) savedFile {
-	name := filepath.Base(dest)
-	saved := savedFile{Rel: "inbox/" + name, Name: name}
-	if fi, err := os.Stat(dest); err == nil {
-		saved.Size = fi.Size()
-	}
-	if mime, ok := workspace.SniffImage(dest); ok {
-		saved.MIME = mime
-		return saved
-	}
-	if !strings.HasPrefix(strings.ToLower(att.MimeType), "image/") {
-		saved.MIME = att.MimeType
-	}
-	return saved
-}
-
-func buildUserMsg(m *telegram.Message, in inboundInput) agent.Message {
-	msg := agent.Message{
-		Role:       agent.RoleUser,
-		Content:    in.Text,
-		Voice:      in.Voice,
-		Sender:     telegram.SenderLabel(m),
-		ChatID:     m.Chat.ID,
-		MessageID:  m.MessageID,
-		Time:       time.Unix(m.Date, 0).In(agent.LoadTimezone()).Format(time.RFC3339),
-		AttachRel:  in.File.Rel,
-		AttachMIME: in.File.MIME,
-		AttachName: in.File.Name,
-		AttachSize: in.File.Size,
-	}
-	if workspace.IsViewableImageMIME(in.File.MIME) {
-		msg.ImageRel = in.File.Rel
-	}
-	if m.From != nil {
-		msg.SenderID = m.From.ID
-	}
-	if id, sender, quote, ok := telegram.ReplyQuote(m, replyQuoteRunes); ok {
-		msg.ReplyToID = id
-		msg.ReplyToSender = sender
-		msg.ReplyToText = quote
-	}
-	return msg
-}
-
-func appendAndCap(msgs []agent.Message, added ...agent.Message) []agent.Message {
-	return agent.TrimToTokenLimit(append(msgs, added...), agent.MaxTranscriptTokens)
-}
-
 func (a *app) waitShutdown() {
 	a.mu.Lock()
-	for k := range a.idleTimers {
-		a.stopIdleTimerLocked(k)
-	}
-	for k := range a.batchTimers {
-		a.stopBatchTimerLocked(k)
+	for _, slot := range a.chats {
+		slot.stopIdleTimer()
+		slot.stopBatchTimer()
 	}
 	a.mu.Unlock()
 
@@ -920,93 +506,4 @@ func (a *app) waitShutdown() {
 	case <-time.After(shutdownWait):
 		slog.Warn("shutdown timed out with active work", "busy", a.busyCount())
 	}
-}
-
-func logModelErr(err error) {
-	slog.Error("model error", "err", err.Error())
-}
-
-func parseUserID(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, errors.New("set it to your numeric Telegram user id")
-	}
-	id, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || id <= 0 {
-		return 0, errors.New("must be a positive integer")
-	}
-	return id, nil
-}
-
-func parseUserIDs(s string) (map[int64]struct{}, error) {
-	out := map[int64]struct{}{}
-	for part := range strings.SplitSeq(s, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		id, err := parseUserID(part)
-		if err != nil {
-			return nil, err
-		}
-		out[id] = struct{}{}
-	}
-	if len(out) == 0 {
-		return nil, errors.New("set it to your numeric Telegram user id")
-	}
-	return out, nil
-}
-
-func firstUserID(s string) int64 {
-	for part := range strings.SplitSeq(s, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if id, err := parseUserID(part); err == nil && id > 0 {
-			return id
-		}
-	}
-	return 0
-}
-
-func parseGroupID(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, nil
-	}
-	id, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || id >= 0 {
-		return 0, errors.New("must be the negative group chat id")
-	}
-	return id, nil
-}
-
-// defaultProviderOrder prefers cache-friendly, fp8-first OpenRouter slugs so
-// consecutive turns stay sticky to one upstream provider without sacrificing
-// model quality or cache-read pricing.
-var defaultProviderOrder = []string{"cohere", "deepinfra", "deepseek", "fireworks", "relace"}
-
-func parseProviderConfig(raw string) *openrouter.ProviderConfig {
-	raw = strings.TrimSpace(raw)
-	if strings.EqualFold(raw, "auto") || strings.EqualFold(raw, "none") {
-		return nil
-	}
-	allow := true
-	if raw == "" {
-		return &openrouter.ProviderConfig{
-			Order:          slices.Clone(defaultProviderOrder),
-			AllowFallbacks: &allow,
-		}
-	}
-	var order []string
-	for part := range strings.SplitSeq(raw, ",") {
-		if p := strings.TrimSpace(part); p != "" {
-			order = append(order, p)
-		}
-	}
-	if len(order) == 0 {
-		return nil
-	}
-	return &openrouter.ProviderConfig{Order: order, AllowFallbacks: &allow}
 }

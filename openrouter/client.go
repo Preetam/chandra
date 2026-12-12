@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -18,7 +19,10 @@ const (
 
 	maxRateLimitRetries = 5
 	maxBackoffSeconds   = 30
+	maxResponseBytes    = 16 << 20
 )
+
+var defaultHTTPClient = &http.Client{Timeout: 3 * time.Minute}
 
 // Client calls OpenRouter's OpenAI-compatible chat API.
 type Client struct {
@@ -104,7 +108,7 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any) (int, [
 
 	client := c.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -112,7 +116,7 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any) (int, [
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	return resp.StatusCode, raw, err
 }
 
@@ -133,16 +137,19 @@ func (c *Client) chatCompletionOnce(ctx context.Context, req *ChatCompletionRequ
 	if err != nil {
 		return nil, false, err
 	}
+	if isTransientHTTP(status) {
+		return nil, true, fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
+	}
 	var out ChatCompletionResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, false, fmt.Errorf("openrouter: decode response: %w (body: %s)", err, truncateBody(raw))
 	}
-	rateLimited := isRateLimitHTTP(status, out.Error)
+	retryable := isRateLimitHTTP(status, out.Error)
 	if out.Error != nil {
-		return &out, rateLimited, fmt.Errorf("%s", formatAPIError(out.Error))
+		return &out, retryable, fmt.Errorf("%s", formatAPIError(out.Error))
 	}
 	if status < 200 || status >= 300 {
-		return &out, rateLimited, fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
+		return &out, retryable, fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
 	}
 	if len(out.Choices) == 0 {
 		return &out, false, fmt.Errorf("empty choices (body: %s)", truncateBody(raw))
@@ -168,8 +175,8 @@ type transcriptionResponse struct {
 	Error *APIError `json:"error,omitempty"`
 }
 
-// Transcribe sends audio to OpenRouter's speech-to-text endpoint.
-// format is a file type such as ogg. Language is left unset so the model can detect it.
+// Transcribe sends audio to OpenRouter's speech-to-text endpoint, retrying on
+// transient 429/5xx responses. format is a file type such as ogg.
 func (c *Client) Transcribe(ctx context.Context, audio []byte, format string) (string, error) {
 	format, err := c.validateTranscribeReq(audio, format)
 	if err != nil {
@@ -182,11 +189,37 @@ func (c *Client) Transcribe(ctx context.Context, audio []byte, format string) (s
 			Format: format,
 		},
 	}
+	var lastErr error
+	for attempt := range maxRateLimitRetries {
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return "", err
+		}
+		text, retryable, err := c.transcribeOnce(ctx, payload)
+		if err == nil {
+			return text, nil
+		}
+		lastErr = err
+		if !retryable {
+			return "", err
+		}
+	}
+	return "", lastErr
+}
+
+func (c *Client) transcribeOnce(ctx context.Context, payload transcriptionRequest) (string, bool, error) {
 	status, raw, err := c.postJSON(ctx, "/audio/transcriptions", payload)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return decodeTranscription(status, raw)
+	if isTransientHTTP(status) || status == 429 {
+		return "", true, fmt.Errorf("HTTP %d: %s", status, truncateBody(raw))
+	}
+	text, err := decodeTranscription(status, raw)
+	return text, false, err
+}
+
+func isTransientHTTP(status int) bool {
+	return status == 502 || status == 503 || status == 504
 }
 
 func (c *Client) validateTranscribeReq(audio []byte, format string) (string, error) {
@@ -254,7 +287,7 @@ func truncateBody(b []byte) string {
 	if len(b) <= maxLen {
 		return string(b)
 	}
-	return string(b[:maxLen]) + "…"
+	return trimUTF8String(string(b), maxLen) + "…"
 }
 
 func formatAPIError(e *APIError) string {
@@ -275,9 +308,20 @@ func formatAPIError(e *APIError) string {
 		const maxMeta = 2048
 		meta := string(e.Metadata)
 		if len(meta) > maxMeta {
-			meta = meta[:maxMeta] + "…"
+			meta = trimUTF8String(meta, maxMeta) + "…"
 		}
 		msg += " metadata=" + meta
 	}
 	return msg
+}
+
+func trimUTF8String(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

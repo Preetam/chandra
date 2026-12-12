@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -169,7 +170,29 @@ func (f *FS) resolveWritable(rel string) (abs, clean string, err error) {
 	if !isWritableWorkspacePath(clean) {
 		return "", "", fmt.Errorf("can only write MEMORY.md, PERSONA.md, or files under notes/ (got %q)", rel)
 	}
+	if err := f.checkNoSymlinkEscape(abs); err != nil {
+		return "", "", err
+	}
 	return abs, clean, nil
+}
+
+func (f *FS) checkNoSymlinkEscape(abs string) error {
+	root := filepath.Clean(f.layout.Root)
+	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
+		root = filepath.Clean(resolvedRoot)
+	}
+	if fi, err := os.Lstat(abs); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err != nil || !pathWithin(root, filepath.Clean(resolved)) {
+			return errors.New("path is outside the data directory")
+		}
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		if !pathWithin(root, filepath.Clean(resolvedDir)) {
+			return errors.New("path is outside the data directory")
+		}
+	}
+	return nil
 }
 
 func isWritableWorkspacePath(clean string) bool {
@@ -239,6 +262,9 @@ func InboundName(messageID int, original string) string {
 		if keep < 1 {
 			base = "file"
 		} else {
+			for keep > 0 && !utf8.RuneStart(base[keep]) {
+				keep--
+			}
 			base = base[:keep] + ext
 		}
 	}

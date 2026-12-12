@@ -254,15 +254,16 @@ func LocalToolCalls(calls []openrouter.ToolCall) []openrouter.ToolCall {
 	return local
 }
 
-// IsWorkspaceTool reports tools whose calls are stripped from persisted
-// transcripts after a turn completes because workspace files live on disk.
-func IsWorkspaceTool(name string) bool {
-	switch name {
-	case ToolListFiles, ToolWriteFile, ToolEditFile:
-		return true
-	default:
-		return false
-	}
+// IsStrippedWorkspaceTool reports workspace inspection tools stripped from
+// persisted transcripts (list_files; text-only read_file is stripped separately).
+// edit_file and write_file stay persisted so later turns know an edit happened.
+func IsStrippedWorkspaceTool(name string) bool {
+	return name == ToolListFiles
+}
+
+// IsWorkspaceWriteTool reports tools disallowed during read-only heartbeats.
+func IsWorkspaceWriteTool(name string) bool {
+	return name == ToolWriteFile || name == ToolEditFile
 }
 
 // StringArg extracts a string property from a decoded tool argument map.

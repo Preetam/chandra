@@ -155,8 +155,13 @@ func waitForSignal(t *testing.T, ch <-chan struct{}) {
 func testApp(t *testing.T, llm agent.Completer, groupID int64) (*app, *mockBot, workspace.Layout) {
 	t.Helper()
 	prevDelay := idleConsolidateDelay
+	prevBatch := inboundBatchDelay
 	idleConsolidateDelay = 0
-	t.Cleanup(func() { idleConsolidateDelay = prevDelay })
+	inboundBatchDelay = 0
+	t.Cleanup(func() {
+		idleConsolidateDelay = prevDelay
+		inboundBatchDelay = prevBatch
+	})
 
 	layout := workspace.NewLayout(t.TempDir())
 	require.NoError(t, layout.EnsureDirs())
@@ -444,4 +449,29 @@ func TestIdleConsolidationFiresAfterSilenceOnWarmTranscript(t *testing.T) {
 	require.Equal(t, "max", req.Reasoning.Effort)
 	require.GreaterOrEqual(t, len(req.Messages), 5)
 	require.Len(t, a.state.Threads["7"].Msgs, 2)
+}
+
+func TestInboundBurstCoalescesIntoSingleTurn(t *testing.T) {
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, reqContaining("spring onions")).Return(textResp("Added both."), nil).Once()
+
+	a, bot, _ := testApp(t, llm, 0)
+	inboundBatchDelay = 25 * time.Millisecond
+	bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
+	bot.On("SendReply", int64(7), "Added both.", 2).Return(nil).Once()
+
+	a.acceptUpdate(userMsgUpdate(1, 7, 7, "private", "add spring onions"))
+	a.acceptUpdate(userMsgUpdate(2, 7, 7, "private", "and chicken"))
+	time.Sleep(80 * time.Millisecond)
+	a.wg.Wait()
+
+	require.Equal(t, 1, llm.calls(), "two rapid messages should coalesce into one LLM turn")
+	req := llm.request(0)
+	var sawBoth int
+	for _, m := range req.Messages {
+		if strings.Contains(m.Content, "spring onions") || strings.Contains(m.Content, "and chicken") {
+			sawBoth++
+		}
+	}
+	require.Equal(t, 2, sawBoth)
 }

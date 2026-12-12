@@ -123,10 +123,6 @@ func (a *app) checkHeartbeatAt(now time.Time) {
 	if _, busy := a.runs[chatKey]; busy {
 		return
 	}
-	a.state.LastHeartbeatAt = now.Unix()
-	if err := a.saveStateLocked(); err != nil {
-		slog.Error("save heartbeat state", "err", err.Error())
-	}
 	chatID := a.primaryChatID
 	a.startRunLocked(chatKey, true, func(ctx context.Context, gen int) {
 		a.runHeartbeatTurn(ctx, chatKey, chatID, gen, now)
@@ -190,10 +186,6 @@ func (a *app) startMemoryPassLocked(chatID int64, now time.Time) bool {
 		return false
 	}
 	a.tidyRunning = true
-	a.state.LastTidyAt = now.Unix()
-	if err := a.saveStateLocked(); err != nil {
-		slog.Error("save nightly tidy state", "err", err.Error())
-	}
 	digest := digestThreads(a.state.Threads, now)
 	a.wg.Add(1)
 	go func() {
@@ -231,7 +223,26 @@ func (a *app) runNightlyTidyTurn(ctx context.Context, chatID int64, now time.Tim
 		}
 		return
 	}
+	a.recordTidyCompleted(now)
 	slog.Info("nightly memory consolidation completed")
+}
+
+func (a *app) recordTidyCompleted(now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.state.LastTidyAt = now.Unix()
+	if err := a.saveStateLocked(); err != nil {
+		slog.Error("save nightly tidy state", "err", err.Error())
+	}
+}
+
+func (a *app) recordHeartbeatCompleted(now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.state.LastHeartbeatAt = now.Unix()
+	if err := a.saveStateLocked(); err != nil {
+		slog.Error("save heartbeat state", "err", err.Error())
+	}
 }
 
 // scheduleIdleConsolidation arms (or resets) a timer to consolidate chatKey's
@@ -317,16 +328,12 @@ func (a *app) fullThreadSnapshot(chatKey string, gen int) (agent.Thread, bool) {
 
 func (a *app) runManualHeartbeat(ctx context.Context, chatKey string, gen int, u telegram.Update) {
 	now := time.Now().In(agent.LoadTimezone())
-	a.mu.Lock()
-	a.state.LastHeartbeatAt = now.Unix()
-	_ = a.saveStateLocked()
-	a.mu.Unlock()
 	a.runHeartbeatTurn(ctx, chatKey, u.Message.Chat.ID, gen, now)
 }
 
 func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
 	hb := loadOptionalText(a.layout.HeartbeatMD)
-	a.runSystemTurn(ctx, systemTurn{
+	if a.runSystemTurn(ctx, systemTurn{
 		chatKey:       chatKey,
 		chatID:        chatID,
 		gen:           gen,
@@ -339,7 +346,9 @@ func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64
 		silentLog:     "heartbeat completed silently",
 		compressOK:    true,
 		readOnlyTools: true,
-	})
+	}) {
+		a.recordHeartbeatCompleted(now)
+	}
 }
 
 func (a *app) runReminderTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
@@ -347,7 +356,7 @@ func (a *app) runReminderTurn(ctx context.Context, chatKey string, chatID int64,
 	if reminders == "" {
 		return
 	}
-	a.runSystemTurn(ctx, systemTurn{
+	_ = a.runSystemTurn(ctx, systemTurn{
 		chatKey:   chatKey,
 		chatID:    chatID,
 		gen:       gen,
@@ -376,10 +385,10 @@ type systemTurn struct {
 	readOnlyTools bool
 }
 
-func (a *app) runSystemTurn(ctx context.Context, st systemTurn) {
+func (a *app) runSystemTurn(ctx context.Context, st systemTurn) bool {
 	snapshot, ok := a.snapshotThread(st.chatKey, st.gen, st.now)
 	if !ok {
-		return
+		return false
 	}
 	turnCtx, cancel := context.WithTimeout(ctx, st.timeout)
 	defer cancel()
@@ -405,20 +414,21 @@ func (a *app) runSystemTurn(ctx context.Context, st systemTurn) {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			logModelErr(err)
 		}
-		return
+		return false
 	}
 	if !a.stillCurrent(st.chatKey, st.gen) {
-		return
+		return false
 	}
 	if agent.IsNoResponse(outcome.Reply) {
 		slog.Info(st.silentLog)
-		return
+		return true
 	}
 	sysMsg.Content = st.marker
 	if !a.commitSystemTurn(st.chatKey, st.gen, sysMsg, outcome) {
-		return
+		return false
 	}
 	a.deliver(ctx, st.chatID, 0, outcome.Reply, outcome.Outbound)
+	return true
 }
 
 func (a *app) snapshotThread(chatKey string, gen int, now time.Time) (agent.Thread, bool) {

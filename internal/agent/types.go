@@ -39,7 +39,7 @@ const (
 	NightlyTidyTimeout = 10 * time.Minute
 
 	bytesPerToken         = 4
-	imageAttachWindow     = 6
+	imageAttachWindow     = 1
 	maxToolCompressIters  = 12
 	summarizeCompressTemp = 0.2
 )

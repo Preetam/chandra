@@ -16,19 +16,24 @@ type Engine struct {
 	Model     string
 	Registry  *Registry
 	Workspace workspace.Store
+	// Provider pins OpenRouter provider routing for sticky prefix caching.
+	Provider *openrouter.ProviderConfig
 	// ReasoningEffort overrides the default "max" effort for this turn.
 	ReasoningEffort string
 	// MaxRounds overrides MaxToolRoundLoops when positive (e.g. for consolidation).
 	MaxRounds int
-	// ReadOnlyTools omits write_file and edit_file from tool definitions
-	// (used for daytime heartbeats so they cannot attempt routine edits).
+	// BatchSize is the number of newly arrived user messages at the tail of
+	// thread.Msgs so all photos in a coalesced album attach on this turn only.
+	BatchSize int
+	// ReadOnlyTools rejects write_file and edit_file at execution time while
+	// keeping the request's tool definitions identical for prefix caching.
 	ReadOnlyTools bool
 }
 
 // RunTurn executes model completions and local tool calls until the model
 // produces a final reply or hits the configured round limit.
 func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope, persona, memory string) (TurnOutcome, error) {
-	tools := append(e.toolDefinitions(), ServerTools()...)
+	tools := append(e.Registry.Definitions(), ServerTools()...)
 	sysPrompt := BuildSystemPrompt(thread, persona)
 	notes := e.workspaceNotes()
 	logInboundUser(thread.Msgs, env)
@@ -55,9 +60,9 @@ func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope
 		choice := resp.Choices[0]
 		calls := LocalToolCalls(normalizeToolCalls(choice.Message.ToolCalls))
 		if len(calls) == 0 {
-			return e.finishTurn(choice, round, turnMsgs, outcome), nil
+			return e.finishTurn(resp, choice, round, turnMsgs, outcome), nil
 		}
-		roundMsgs, stopped := e.executeToolRound(ctx, round, choice.Message, calls, &outcome)
+		roundMsgs, stopped := e.executeToolRound(ctx, round, resp, choice.Message, calls, &outcome)
 		turnMsgs = append(turnMsgs, roundMsgs...)
 		if stopped {
 			outcome.Persisted = turnMsgs
@@ -75,26 +80,12 @@ func (e *Engine) workspaceNotes() []string {
 	return e.Workspace.Notes()
 }
 
-func (e *Engine) toolDefinitions() []openrouter.Tool {
-	defs := e.Registry.Definitions()
-	if !e.ReadOnlyTools {
-		return defs
-	}
-	filtered := make([]openrouter.Tool, 0, len(defs))
-	for _, d := range defs {
-		if d.Function != nil && (d.Function.Name == ToolWriteFile || d.Function.Name == ToolEditFile) {
-			continue
-		}
-		filtered = append(filtered, d)
-	}
-	return filtered
-}
-
 func (e *Engine) buildRequest(sysPrompt, memory string, notes []string, prior, turnMsgs []Message, tools []openrouter.Tool) *openrouter.ChatCompletionRequest {
 	history := make([]Message, 0, len(prior)+len(turnMsgs))
 	history = append(history, prior...)
 	history = append(history, turnMsgs...)
-	keepFrom := max(len(prior)-imageAttachWindow, 0)
+	window := max(e.BatchSize, imageAttachWindow)
+	keepFrom := max(len(prior)-window, 0)
 
 	effort := e.ReasoningEffort
 	if effort == "" {
@@ -107,19 +98,13 @@ func (e *Engine) buildRequest(sysPrompt, memory string, notes []string, prior, t
 		ToolChoice:   "auto",
 		MaxToolCalls: serverToolBudget(),
 		Reasoning:    &openrouter.ReasoningConfig{Enabled: true, Effort: effort},
+		Provider:     e.Provider,
 	}
 }
 
-func (e *Engine) finishTurn(choice openrouter.Choice, round int, turnMsgs []Message, outcome TurnOutcome) TurnOutcome {
+func (e *Engine) finishTurn(resp *openrouter.ChatCompletionResponse, choice openrouter.Choice, round int, turnMsgs []Message, outcome TurnOutcome) TurnOutcome {
 	stored, reply := cleanAssistantReply(choice.Message.Content)
-	slog.Info("llm message",
-		"role", "assistant",
-		"round", round,
-		"model", e.Model,
-		"content_len", len(reply),
-		"reasoning_len", len(choice.Message.Reasoning),
-		"finish_reason", choice.FinishReason,
-	)
+	logCompletion("stop", round, e.Model, resp, len(reply), len(choice.Message.Reasoning), 0, choice.FinishReason)
 	if stored != "" && !IsNoResponse(stored) {
 		turnMsgs = append(turnMsgs, Message{Role: RoleAssistant, Content: stored})
 	}
@@ -128,9 +113,9 @@ func (e *Engine) finishTurn(choice openrouter.Choice, round int, turnMsgs []Mess
 	return outcome
 }
 
-func (e *Engine) executeToolRound(ctx context.Context, round int, msg openrouter.Message, calls []openrouter.ToolCall, outcome *TurnOutcome) ([]Message, bool) {
+func (e *Engine) executeToolRound(ctx context.Context, round int, resp *openrouter.ChatCompletionResponse, msg openrouter.Message, calls []openrouter.ToolCall, outcome *TurnOutcome) ([]Message, bool) {
 	assignMissingCallIDs(calls, round)
-	slog.Info("llm message", "role", RoleAssistant, "round", round, "model", e.Model, "tool_call_count", len(calls))
+	logCompletion("tool_calls", round, e.Model, resp, 0, len(msg.Reasoning), len(calls), "tool_calls")
 
 	out := make([]Message, 0, 1+len(calls))
 	out = append(out, Message{
@@ -152,11 +137,38 @@ func (e *Engine) executeToolRound(ctx context.Context, round int, msg openrouter
 	return out, stopped
 }
 
+func logCompletion(kind string, round int, model string, resp *openrouter.ChatCompletionResponse, contentLen, reasoningLen, toolCount int, finish string) {
+	attrs := []any{
+		"role", RoleAssistant,
+		"kind", kind,
+		"round", round,
+		"model", model,
+		"content_len", contentLen,
+		"reasoning_len", reasoningLen,
+		"tool_call_count", toolCount,
+		"finish_reason", finish,
+	}
+	if resp != nil {
+		if resp.Provider != "" {
+			attrs = append(attrs, "provider", resp.Provider)
+		}
+		if resp.Usage != nil {
+			attrs = append(attrs,
+				"prompt_tokens", resp.Usage.PromptTokens,
+				"cached_tokens", resp.Usage.PromptTokensDetails.CachedTokens,
+				"reasoning_tokens", resp.Usage.CompletionTokensDetails.ReasoningTokens,
+				"cost", resp.Usage.Cost,
+			)
+		}
+	}
+	slog.Info("llm message", attrs...)
+}
+
 func (e *Engine) runOneTool(ctx context.Context, round int, tc openrouter.ToolCall, outcome *TurnOutcome) (Message, bool) {
 	if ctx.Err() != nil {
 		return toolResultMsg(tc, "Error: stopped", nil), true
 	}
-	res, err := runToolCall(ctx, e.Registry, tc, &outcome.Pending)
+	res, err := runToolCall(ctx, e.Registry, tc, e.ReadOnlyTools, &outcome.Pending)
 	canceled := err != nil && ctx.Err() != nil
 	if canceled {
 		res = ToolResult{Text: "Error: stopped"}
@@ -200,7 +212,11 @@ func appendOutbound(dst *[]OutboundFile, added []OutboundFile) {
 	}
 }
 
-func runToolCall(ctx context.Context, reg *Registry, tc openrouter.ToolCall, pending **PendingTool) (ToolResult, error) {
+func runToolCall(ctx context.Context, reg *Registry, tc openrouter.ToolCall, readOnly bool, pending **PendingTool) (ToolResult, error) {
+	if readOnly && IsWorkspaceWriteTool(tc.Function.Name) {
+		err := fmt.Errorf("%s is disabled during read-only heartbeats", tc.Function.Name)
+		return ToolResult{Text: "Error: " + err.Error()}, err
+	}
 	tool, ok := reg.Lookup(tc.Function.Name)
 	if !ok {
 		return ToolResult{Text: "Error: " + ClipToolErr(fmt.Errorf("unknown tool %q", tc.Function.Name))}, fmt.Errorf("unknown tool")
@@ -322,9 +338,11 @@ func mediaRelOf(m Message, allowImages bool) string {
 	}
 }
 
-// FilterPersistedTurnMsgs strips internal workspace tool rounds (list_files,
-// write_file, edit_file, and text-only read_file results) and any intermediate
-// prose attached to them so stale file dumps never linger in state.json.
+// FilterPersistedTurnMsgs strips bulky inspection tool rounds (list_files and
+// text-only read_file dumps) from state.json while keeping edit_file/write_file
+// calls so future turns know an edit actually ran (avoiding paranoid re-reads).
+// Draft assistant prose emitted on intermediate tool-call rounds is cleared so
+// only the final delivered reply's text persists.
 func FilterPersistedTurnMsgs(msgs []Message) []Message {
 	droppedIDs := strippedToolCallIDs(msgs)
 	out := make([]Message, 0, len(msgs))
@@ -337,6 +355,7 @@ func FilterPersistedTurnMsgs(msgs []Message) []Message {
 			if len(kept) == 0 {
 				continue
 			}
+			m.Content = ""
 			m.ToolCalls = kept
 		}
 		out = append(out, m)
@@ -350,7 +369,7 @@ func strippedToolCallIDs(msgs []Message) map[string]bool {
 		if m.Role != RoleTool {
 			continue
 		}
-		if IsWorkspaceTool(m.Name) || (m.Name == ToolReadFile && m.AttachRel == "" && m.ImageRel == "") {
+		if IsStrippedWorkspaceTool(m.Name) || (m.Name == ToolReadFile && m.AttachRel == "" && m.ImageRel == "") {
 			ids[m.ToolCallID] = true
 		}
 	}
@@ -360,7 +379,7 @@ func strippedToolCallIDs(msgs []Message) map[string]bool {
 func filterKeptCalls(calls []openrouter.ToolCall, dropped map[string]bool) []openrouter.ToolCall {
 	kept := make([]openrouter.ToolCall, 0, len(calls))
 	for _, tc := range calls {
-		if !dropped[tc.ID] && !IsWorkspaceTool(tc.Function.Name) {
+		if !dropped[tc.ID] && !IsStrippedWorkspaceTool(tc.Function.Name) {
 			kept = append(kept, tc)
 		}
 	}

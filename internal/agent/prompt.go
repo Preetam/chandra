@@ -43,7 +43,7 @@ How to operate:
 Messages and attachments:
 - Each user message is wrapped in <message> with sender, sender_id, time, and weekday. Answer the last <message>. Never output <message>, <reply_to>, <attachment>, or <caption> tags yourself.
 - <reply_to> quotes an earlier message; <attachment path="inbox/..."> is a saved file (<caption> holds its caption); <voice> is speech-to-text (account for phonetic slips on names using PERSONA.md and MEMORY.md).
-- Recent JPEG/PNG/GIF images are attached directly. Use read_file on inbox/... to inspect an older image or a PDF, and send_file to send a file back.
+- A photo is attached on the turn it arrives. Use read_file on inbox/... to re-view an older photo or inspect a PDF, and send_file to send a file back.
 
 Workspace (unstructured markdown files you own and maintain):
 - PERSONA.md is loaded below; edit it with edit_file only when a user updates a standing preference.
@@ -65,7 +65,7 @@ When doing detailed research (cost tables, itineraries, apartment comparisons), 
 During multi-turn planning, state only what changed or the new delta—never re-list full budgets, flights, or caveats you already sent in the prior turn.
 *Bold* and _italic_ render. Do not use headings, tables, or nested outlines.
 To ping someone in this chat, write [[Name|sender_id]] using the sender_id on their message.
-If there is nothing to say, reply strictly with [[no response]] to stay silent.`
+Only reply with [[no response]] on scheduled heartbeats, due reminders, or silent maintenance passes—always give a short reply to a live human message (even "thanks" or "got it").`
 	if thread.Summary != "" {
 		sys += "\n\n[Earlier context]\n" + thread.Summary
 	}

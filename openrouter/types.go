@@ -18,6 +18,14 @@ type ChatCompletionRequest struct {
 	MaxToolCalls *int             `json:"max_tool_calls,omitempty"`
 	Stream       bool             `json:"stream,omitempty"`
 	Reasoning    *ReasoningConfig `json:"reasoning,omitempty"`
+	Provider     *ProviderConfig  `json:"provider,omitempty"`
+}
+
+// ProviderConfig controls OpenRouter upstream provider selection so consecutive
+// turns stay sticky to one provider and preserve prompt prefix caching.
+type ProviderConfig struct {
+	Order          []string `json:"order,omitempty"`
+	AllowFallbacks *bool    `json:"allow_fallbacks,omitempty"`
 }
 
 // ReasoningConfig turns on a model's thinking pass. The thoughts are not shown to the user.
@@ -205,11 +213,12 @@ type ToolFunction struct {
 
 // ChatCompletionResponse is a non-streaming completion response.
 type ChatCompletionResponse struct {
-	ID      string    `json:"id"`
-	Model   string    `json:"model"`
-	Choices []Choice  `json:"choices"`
-	Usage   *Usage    `json:"usage,omitempty"`
-	Error   *APIError `json:"error,omitempty"`
+	ID       string    `json:"id"`
+	Model    string    `json:"model"`
+	Provider string    `json:"provider,omitempty"`
+	Choices  []Choice  `json:"choices"`
+	Usage    *Usage    `json:"usage,omitempty"`
+	Error    *APIError `json:"error,omitempty"`
 }
 
 // Choice is one completion alternative.
@@ -219,11 +228,25 @@ type Choice struct {
 	FinishReason string  `json:"finish_reason,omitempty"`
 }
 
-// Usage reports token counts when present.
+// Usage reports token counts, cache hits, reasoning tokens, and USD cost.
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens            int                     `json:"prompt_tokens"`
+	CompletionTokens        int                     `json:"completion_tokens"`
+	TotalTokens             int                     `json:"total_tokens"`
+	Cost                    float64                 `json:"cost,omitempty"`
+	PromptTokensDetails     PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+}
+
+// PromptTokensDetails breaks down prompt tokens by cache hit/write.
+type PromptTokensDetails struct {
+	CachedTokens     int `json:"cached_tokens,omitempty"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+}
+
+// CompletionTokensDetails breaks down completion tokens by reasoning usage.
+type CompletionTokensDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 }
 
 // APIError is returned in the JSON body on some failures.

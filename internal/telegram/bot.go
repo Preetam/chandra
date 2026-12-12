@@ -233,7 +233,7 @@ func (b *Bot) sendTextPart(chatID int64, part string, replyTo int) error {
 
 func buildSendBody(chatID int64, part string, replyTo int) map[string]any {
 	formatted := FormatHTML(part)
-	body := map[string]any{"chat_id": chatID, "text": part}
+	body := map[string]any{"chat_id": chatID, "text": PlainText(part)}
 	if formatted != part && len(formatted) <= MaxMessageLen {
 		body["text"] = formatted
 		body["parse_mode"] = "HTML"

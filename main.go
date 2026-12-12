@@ -22,6 +22,7 @@ type envConfig struct {
 	BotToken    string
 	APIKey      string
 	Model       string
+	Provider    *openrouter.ProviderConfig
 	Allowed     map[int64]struct{}
 	PrimaryUser int64
 	GroupID     int64
@@ -32,6 +33,7 @@ func loadEnvConfig() (envConfig, error) {
 		BotToken: os.Getenv("TELEGRAM_BOT_TOKEN"),
 		APIKey:   os.Getenv("OPENROUTER_API_KEY"),
 		Model:    os.Getenv("OPENROUTER_MODEL"),
+		Provider: parseProviderConfig(os.Getenv("OPENROUTER_PROVIDER_ORDER")),
 	}
 	if cfg.BotToken == "" {
 		return envConfig{}, errors.New("TELEGRAM_BOT_TOKEN is required")
@@ -88,6 +90,7 @@ func run() error {
 		Bot:         bot,
 		LLM:         llm,
 		Model:       cfg.Model,
+		Provider:    cfg.Provider,
 		Layout:      layout,
 		Workspace:   ws,
 		Registry:    reg,

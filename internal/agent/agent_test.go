@@ -230,8 +230,14 @@ func TestWorkspaceToolStrippingDropsIntermediateProse(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Payroll marked done.", out.Reply)
 	require.Equal(t, "Payroll: done\n", ws.LoadMemory())
-	require.Len(t, out.Persisted, 1)
-	require.Equal(t, "Payroll marked done.", out.Persisted[0].Content)
+	// edit_file tool call + result stay persisted (preventing model amnesia on next turn),
+	// while intermediate draft prose on the tool-call assistant message is cleared.
+	require.Len(t, out.Persisted, 3)
+	require.Empty(t, out.Persisted[0].Content)
+	require.Len(t, out.Persisted[0].ToolCalls, 1)
+	require.Equal(t, agent.ToolEditFile, out.Persisted[0].ToolCalls[0].Function.Name)
+	require.Equal(t, agent.RoleTool, out.Persisted[1].Role)
+	require.Equal(t, "Payroll marked done.", out.Persisted[2].Content)
 }
 
 func TestReadFileAndSendFileReturnExplicitResults(t *testing.T) {
@@ -325,13 +331,24 @@ func TestReadOnlyToolsAndTextReadFileStripping(t *testing.T) {
 	require.Len(t, out.Persisted, 1)
 	require.Equal(t, "Just milk.", out.Persisted[0].Content)
 
-	// ReadOnlyTools omits write_file and edit_file from the completion request.
+	// ReadOnlyTools keeps identical tool definitions (for prefix caching) and
+	// rejects write_file/edit_file at execution time instead.
+	var sawEdit bool
 	for _, tool := range llm.request(0).Tools {
-		if tool.Function != nil {
-			require.NotEqual(t, "write_file", tool.Function.Name)
-			require.NotEqual(t, "edit_file", tool.Function.Name)
+		if tool.Function != nil && tool.Function.Name == agent.ToolEditFile {
+			sawEdit = true
 		}
 	}
+	require.True(t, sawEdit, "tool definitions must stay identical for prefix caching")
+
+	llm2 := newMockCompleter(t)
+	llm2.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("[[no response]]"), nil).Once()
+	llm2.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c2", agent.ToolEditFile, `{"path":"MEMORY.md","old_text":"","new_text":"nope"}`), nil).Once()
+	eng2 := &agent.Engine{Client: llm2, Model: "m", Registry: reg, Workspace: ws, ReadOnlyTools: true}
+	out2, err := eng2.RunTurn(context.Background(), agent.Thread{Msgs: []agent.Message{{Role: "user", Content: "hb"}}}, agent.InboundEnvelope{}, "", "")
+	require.NoError(t, err)
+	require.Equal(t, "[[no response]]", out2.Reply)
+	require.Empty(t, ws.LoadMemory(), "read-only heartbeat must not mutate MEMORY.md")
 }
 
 func TestTrimToTokenLimitPreservesUserBoundary(t *testing.T) {

@@ -125,6 +125,19 @@ One or more explicit reminders in notes/reminders.md appear due now.
 3. If nothing is actually due right now, reply strictly [[no response]].`, timeStr, reminders)
 }
 
+// BuildIdleConsolidationPrompt returns the synthetic user message for the
+// warm-cache post-chat consolidation pass triggered after a chat goes quiet.
+func BuildIdleConsolidationPrompt(now time.Time) string {
+	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
+	return fmt.Sprintf(`[Post-chat memory consolidation]
+Current time: %s
+
+This is a silent post-chat pass running on top of the conversation above. Do not send a user-facing message, and do not touch PERSONA.md.
+1. Reconcile sourced facts from the recent turns above into MEMORY.md and relevant notes/<topic>.md files, tagging new facts, dates, or tasks with [who, date].
+2. Move bulky details (groceries, reading log, fitness log, travel estimates, doctor/vendor info) into notes/<topic>.md so MEMORY.md stays compact (~1–2 KB). Never add a pointer to a notes/ file without writing the referenced details there first.
+3. Delete any unsourced guesses, hypothetical plans, or synthetic deadlines. Batch reads and edits cleanly, touch only files relevant to this chat, and call edit_file/write_file only if changes are needed. Then reply strictly with [[no response]].`, timeStr)
+}
+
 // BuildNightlyPrompt returns the synthetic user message for the 2:30 AM maintenance pass.
 func BuildNightlyPrompt(now time.Time) string {
 	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Preetam/chandra/openrouter"
 )
@@ -64,14 +65,29 @@ func estimateMsgBytes(m Message) int {
 	return n
 }
 
-// TruncateToolResult bounds a tool output before persisting it to state.json.
+// TruncateToolResult bounds a tool output on a valid UTF-8 boundary before
+// persisting it to state.json.
 func TruncateToolResult(s string) string {
 	if len(s) <= MaxToolResultChars {
 		return s
 	}
 	note := fmt.Sprintf("\n\n[truncated from %d chars]", len(s))
 	room := max(MaxToolResultChars-len(note), 0)
-	return s[:room] + note
+	return truncateUTF8(s, room) + note
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // MsgToTranscriptLine renders one Message as a compact single-line summary for

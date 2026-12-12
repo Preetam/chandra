@@ -222,11 +222,11 @@ func runToolCall(ctx context.Context, reg *Registry, tc openrouter.ToolCall, pen
 	return res, nil
 }
 
-// ClipToolErr trims an error string for model-visible tool output.
+// ClipToolErr trims an error string on a valid UTF-8 boundary for model-visible tool output.
 func ClipToolErr(err error) string {
 	s := err.Error()
 	if len(s) > 400 {
-		return s[:400] + "…"
+		return truncateUTF8(s, 400) + "…"
 	}
 	return s
 }

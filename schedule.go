@@ -161,7 +161,7 @@ func (a *app) checkDueRemindersAt(now time.Time) bool {
 	}
 	a.lastReminderAt = now
 	chatID := a.primaryChatID
-	a.startRunLocked(chatKey, true, func(ctx context.Context, gen int) {
+	a.startRunLocked(chatKey, false, func(ctx context.Context, gen int) {
 		a.runReminderTurn(ctx, chatKey, chatID, gen, now)
 	})
 	return true
@@ -284,7 +284,7 @@ func (a *app) runIdleConsolidationTurn(ctx context.Context, chatKey string, chat
 
 	snapshot.Msgs = append(snapshot.Msgs, agent.Message{
 		Role:    agent.RoleUser,
-		Content: agent.BuildNightlyPrompt(now),
+		Content: agent.BuildIdleConsolidationPrompt(now),
 		Sender:  agent.SenderSystem,
 		ChatID:  chatID,
 		Time:    now.In(agent.LoadTimezone()).Format(time.RFC3339),
@@ -428,10 +428,10 @@ func (a *app) snapshotThread(chatKey string, gen int, now time.Time) (agent.Thre
 		return agent.Thread{}, false
 	}
 	t := a.state.Thread(chatKey)
-	t.Msgs = agent.TrimToTokenLimit(
+	t.Msgs = slices.Clone(agent.TrimToTokenLimit(
 		recentTailFromUser(t.Msgs, now, systemTurnHistoryAge, systemTurnHistoryMax),
 		systemTurnMaxTokens,
-	)
+	))
 	return t, true
 }
 
@@ -483,23 +483,25 @@ func (a *app) commitSystemTurn(chatKey string, gen int, marker agent.Message, ou
 
 // --- Nightly digest & daily backups ---
 
+type chatDigest struct {
+	key   string
+	lines []string
+}
+
 func digestThreads(threads map[string]agent.Thread, now time.Time) string {
-	keys := sortedThreadKeys(threads)
-	if len(keys) == 0 {
+	cutoff := now.Add(-nightlyDigestMaxAge)
+	sections := collectDigestSections(threads, cutoff)
+	if len(sections) == 0 {
 		return ""
 	}
-	cutoff := now.Add(-nightlyDigestMaxAge)
 	const header = "\n\nRecent messages from every chat:"
 	var b strings.Builder
 	wrote := false
 	remaining := maxDigestBytes - len(header)
-	for _, key := range keys {
-		lines := threadDigestLines(threads[key].Msgs, cutoff)
-		if len(lines) == 0 {
-			continue
-		}
-		secHeader := "\n\nChat " + key + "\n"
-		body := joinNewestLines(lines, remaining-len(secHeader))
+	for i, sec := range sections {
+		share := remaining / (len(sections) - i)
+		secHeader := "\n\nChat " + sec.key + "\n"
+		body := joinNewestLines(sec.lines, share-len(secHeader))
 		if body == "" {
 			continue
 		}
@@ -512,6 +514,17 @@ func digestThreads(threads map[string]agent.Thread, now time.Time) string {
 		remaining -= len(secHeader) + len(body)
 	}
 	return b.String()
+}
+
+func collectDigestSections(threads map[string]agent.Thread, cutoff time.Time) []chatDigest {
+	keys := sortedThreadKeys(threads)
+	out := make([]chatDigest, 0, len(keys))
+	for _, key := range keys {
+		if lines := threadDigestLines(threads[key].Msgs, cutoff); len(lines) > 0 {
+			out = append(out, chatDigest{key: key, lines: lines})
+		}
+	}
+	return out
 }
 
 func joinNewestLines(lines []string, budget int) string {

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -391,7 +392,11 @@ func (a *app) runUserTurn(ctx context.Context, chatKey string, gen int, u telegr
 	if (strings.TrimSpace(in.Text) == "" && in.File.Rel == "") || !a.stillCurrent(chatKey, gen) {
 		return
 	}
-	snapshot, ok := a.recordUserMessage(chatKey, gen, u.Message, in)
+	snapshot, ok, saveErr := a.recordUserMessage(chatKey, gen, u.Message, in)
+	if saveErr != nil {
+		_ = a.bot.SendMessage(chatID, telegram.SafeError(saveErr))
+		return
+	}
 	if !ok {
 		return
 	}
@@ -434,12 +439,12 @@ func (a *app) sendInboundError(chatID int64, err error) {
 	}
 }
 
-func (a *app) recordUserMessage(chatKey string, gen int, msg *telegram.Message, in inboundInput) (agent.Thread, bool) {
+func (a *app) recordUserMessage(chatKey string, gen int, msg *telegram.Message, in inboundInput) (agent.Thread, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	if a.gen[chatKey] != gen {
-		return agent.Thread{}, false
+		return agent.Thread{}, false, nil
 	}
 	thread := a.state.Thread(chatKey)
 	thread.Pending = nil
@@ -447,10 +452,10 @@ func (a *app) recordUserMessage(chatKey string, gen int, msg *telegram.Message, 
 	a.state.Threads[chatKey] = thread
 	if err := a.saveStateLocked(); err != nil {
 		slog.Error("save state", "err", err.Error())
-		_ = a.bot.SendMessage(msg.Chat.ID, telegram.SafeError(err))
-		return agent.Thread{}, false
+		return agent.Thread{}, false, err
 	}
-	return thread, true
+	thread.Msgs = slices.Clone(thread.Msgs)
+	return thread, true, nil
 }
 
 func (a *app) executeAndDeliverUserTurn(ctx context.Context, chatKey string, gen int, msg *telegram.Message, snapshot agent.Thread) {

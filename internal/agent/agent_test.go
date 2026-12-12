@@ -349,3 +349,20 @@ func TestTrimToTokenLimitPreservesUserBoundary(t *testing.T) {
 	require.Equal(t, "second", got[0].Content)
 	require.Equal(t, "a2", got[1].Content)
 }
+
+func TestUTF8SafeTruncationAndIdlePrompt(t *testing.T) {
+	// Em-dash is 3 bytes in UTF-8; clipping at 400 bytes must never split a rune.
+	longErr := errors.New(strings.Repeat("—", 200))
+	clipped := agent.ClipToolErr(longErr)
+	require.True(t, strings.HasSuffix(clipped, "…"))
+	require.Equal(t, strings.ToValidUTF8(clipped, ""), clipped)
+
+	longOut := strings.Repeat("—", agent.MaxToolResultChars)
+	trunc := agent.TruncateToolResult(longOut)
+	require.LessOrEqual(t, len(trunc), agent.MaxToolResultChars)
+	require.Equal(t, strings.ToValidUTF8(trunc, ""), trunc)
+
+	idle := agent.BuildIdleConsolidationPrompt(time.Date(2026, time.December, 12, 21, 30, 0, 0, agent.LoadTimezone()))
+	require.Contains(t, idle, "Post-chat memory consolidation")
+	require.NotContains(t, idle, "2:30 AM")
+}

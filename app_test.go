@@ -348,7 +348,7 @@ func TestDigestThreadsExcludesUnansweredHeartbeatsAndStaleMessages(t *testing.T)
 	require.NotContains(t, got, "Unanswered nag")
 	require.NotContains(t, got, "Chat -200")
 
-	// Oversized digests must keep headers intact and trim on whole-line boundaries.
+	// Oversized group chat must not starve a 1:1 chat out of the digest.
 	bigLine := strings.Repeat("word ", 400) // ~2KB per line
 	bigMsgs := make([]agent.Message, 0, 10)
 	for i := range 10 {
@@ -357,10 +357,15 @@ func TestDigestThreadsExcludesUnansweredHeartbeatsAndStaleMessages(t *testing.T)
 			Content: "TURN-" + string(rune('0'+i)) + " " + bigLine,
 		})
 	}
-	capped := digestThreads(map[string]agent.Thread{"-100": {Msgs: bigMsgs}}, now)
+	capped := digestThreads(map[string]agent.Thread{
+		"-100": {Msgs: bigMsgs},
+		"869":  {Msgs: []agent.Message{{Role: agent.RoleUser, Sender: "Preetam", SenderID: 1, Time: recentTime, Content: "private run"}}},
+	}, now)
 	require.LessOrEqual(t, len(capped), maxDigestBytes)
 	require.True(t, strings.HasPrefix(capped, "\n\nRecent messages from every chat:\n\nChat -100\nPreetam: TURN-"))
 	require.Contains(t, capped, "TURN-9")
+	require.Contains(t, capped, "Chat 869")
+	require.Contains(t, capped, "private run")
 }
 
 func TestHeartbeatSendsOnlyRecentTailNotFullHistory(t *testing.T) {
@@ -420,7 +425,7 @@ func TestIdleConsolidationFiresAfterSilenceOnWarmTranscript(t *testing.T) {
 	llm.On("ChatCompletion", mock.Anything, reqWithRole("tool")).
 		Run(func(mock.Arguments) { close(done) }).
 		Return(textResp("[[no response]]"), nil).Once()
-	llm.On("ChatCompletion", mock.Anything, reqContaining("Nightly memory maintenance")).
+	llm.On("ChatCompletion", mock.Anything, reqContaining("Post-chat memory consolidation")).
 		Return(toolResp("c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: milk\n","new_text":"Done: milk\n"}`), nil).Once()
 
 	a, bot, layout := testApp(t, llm, 0)

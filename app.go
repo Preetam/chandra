@@ -79,28 +79,31 @@ type appConfig struct {
 // app coordinates Telegram updates, per-chat serialization, inbound media
 // ingestion, and scheduled background passes.
 type app struct {
-	mu             sync.Mutex
-	bot            telegram.Messenger
-	llm            agent.Completer
-	model          string
-	layout         workspace.Layout
-	workspace      workspace.Store
-	registry       *agent.Registry
-	allowed        map[int64]struct{}
-	groupID        int64
-	primaryChatID  int64
-	state          *agent.State
-	root           context.Context
-	engine         *agent.Engine
-	speech         transcriber
-	tidyRunning    bool
-	lastReminderAt time.Time
+	mu                   sync.Mutex
+	bot                  telegram.Messenger
+	llm                  agent.Completer
+	model                string
+	layout               workspace.Layout
+	workspace            workspace.Store
+	registry             *agent.Registry
+	allowed              map[int64]struct{}
+	groupID              int64
+	primaryChatID        int64
+	state                *agent.State
+	root                 context.Context
+	engine               *agent.Engine
+	speech               transcriber
+	tidyRunning          bool
+	lastReminderAt       time.Time
+	lastHeartbeatAttempt time.Time
+	lastTidyAttempt      time.Time
 
 	runs           map[string]*chatRun
 	queues         map[string][]telegram.Update
 	gen            map[string]int
 	idleTimers     map[string]*time.Timer
 	batchTimers    map[string]*time.Timer
+	batchSeq       map[string]int
 	pendingBatches map[string][]telegram.Update
 	wg             sync.WaitGroup
 }
@@ -128,6 +131,7 @@ func newApp(cfg appConfig) *app {
 		gen:            map[string]int{},
 		idleTimers:     map[string]*time.Timer{},
 		batchTimers:    map[string]*time.Timer{},
+		batchSeq:       map[string]int{},
 		pendingBatches: map[string][]telegram.Update{},
 		engine: &agent.Engine{
 			Client:    cfg.LLM,
@@ -286,14 +290,16 @@ func (a *app) enqueueOrLaunchLocked(chatKey string, u telegram.Update) (int64, s
 func (a *app) bufferInboundLocked(chatKey string, u telegram.Update) {
 	a.pendingBatches[chatKey] = append(a.pendingBatches[chatKey], u)
 	a.stopBatchTimerLocked(chatKey)
-	gen := a.gen[chatKey]
+	a.batchSeq[chatKey]++
+	gen, seq := a.gen[chatKey], a.batchSeq[chatKey]
 	a.batchTimers[chatKey] = time.AfterFunc(inboundBatchDelay, func() {
-		a.flushInboundBatch(chatKey, gen)
+		a.flushInboundBatch(chatKey, gen, seq)
 	})
 }
 
 func (a *app) flushBatchOrLaunchLocked(chatKey string, u telegram.Update) {
 	a.stopBatchTimerLocked(chatKey)
+	a.batchSeq[chatKey]++
 	if prior := a.pendingBatches[chatKey]; len(prior) > 0 {
 		delete(a.pendingBatches, chatKey)
 		a.queues[chatKey] = append(a.queues[chatKey], u)
@@ -303,10 +309,13 @@ func (a *app) flushBatchOrLaunchLocked(chatKey string, u telegram.Update) {
 	a.launchUserBatchLocked(chatKey, []telegram.Update{u})
 }
 
-func (a *app) flushInboundBatch(chatKey string, gen int) {
+func (a *app) flushInboundBatch(chatKey string, gen, seq int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	if a.batchSeq[chatKey] != seq {
+		return
+	}
 	delete(a.batchTimers, chatKey)
 	if a.root.Err() != nil || a.gen[chatKey] != gen {
 		delete(a.pendingBatches, chatKey)
@@ -322,6 +331,13 @@ func (a *app) flushInboundBatch(chatKey string, gen int) {
 		return
 	}
 	a.launchUserBatchLocked(chatKey, batch)
+}
+
+func (a *app) chatBusyLocked(chatKey string) bool {
+	if _, busy := a.runs[chatKey]; busy {
+		return true
+	}
+	return len(a.pendingBatches[chatKey]) > 0
 }
 
 func (a *app) stopBatchTimerLocked(chatKey string) {
@@ -363,7 +379,11 @@ func logRejectedUpdate(msg *telegram.Message) {
 
 func (a *app) cancelChatLocked(chatKey string) (wasBusy, hadPending bool) {
 	a.stopBatchTimerLocked(chatKey)
-	delete(a.pendingBatches, chatKey)
+	a.batchSeq[chatKey]++
+	if len(a.pendingBatches[chatKey]) > 0 {
+		delete(a.pendingBatches, chatKey)
+		hadPending = true
+	}
 	if run, busy := a.runs[chatKey]; busy {
 		run.cancel()
 		wasBusy = true
@@ -491,7 +511,7 @@ func (a *app) ingestBatch(ctx context.Context, chatID int64, batch []telegram.Up
 		in, err := a.ingestInbound(ctx, u.Message)
 		if err != nil {
 			a.sendInboundError(chatID, err)
-			return nil, false
+			continue
 		}
 		if strings.TrimSpace(in.Text) == "" && in.File.Rel == "" {
 			continue
@@ -962,9 +982,10 @@ func parseGroupID(s string) (int64, error) {
 	return id, nil
 }
 
-// defaultProviderOrder prefers cache-friendly, low-cost OpenRouter endpoints
-// so consecutive rounds stay sticky to one upstream provider.
-var defaultProviderOrder = []string{"Relace", "Sail Research", "DeepSeek", "Fireworks"}
+// defaultProviderOrder prefers cache-friendly, fp8-first OpenRouter slugs so
+// consecutive turns stay sticky to one upstream provider without sacrificing
+// model quality or cache-read pricing.
+var defaultProviderOrder = []string{"cohere", "deepinfra", "deepseek", "fireworks", "relace"}
 
 func parseProviderConfig(raw string) *openrouter.ProviderConfig {
 	raw = strings.TrimSpace(raw)

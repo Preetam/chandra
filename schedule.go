@@ -119,10 +119,14 @@ func (a *app) checkHeartbeatAt(now time.Time) {
 	if a.primaryChatID == 0 || heartbeatRanRecently(a.state.LastHeartbeatAt, now) {
 		return
 	}
-	chatKey := strconv.FormatInt(a.primaryChatID, 10)
-	if _, busy := a.runs[chatKey]; busy {
+	if !a.lastHeartbeatAttempt.IsZero() && now.Sub(a.lastHeartbeatAttempt) < reminderCooldown {
 		return
 	}
+	chatKey := strconv.FormatInt(a.primaryChatID, 10)
+	if a.chatBusyLocked(chatKey) {
+		return
+	}
+	a.lastHeartbeatAttempt = now
 	chatID := a.primaryChatID
 	a.startRunLocked(chatKey, true, func(ctx context.Context, gen int) {
 		a.runHeartbeatTurn(ctx, chatKey, chatID, gen, now)
@@ -152,7 +156,7 @@ func (a *app) checkDueRemindersAt(now time.Time) bool {
 		return false
 	}
 	chatKey := strconv.FormatInt(a.primaryChatID, 10)
-	if _, busy := a.runs[chatKey]; busy {
+	if a.chatBusyLocked(chatKey) {
 		return false
 	}
 	a.lastReminderAt = now
@@ -170,6 +174,10 @@ func (a *app) checkNightlyTidyAt(now time.Time) {
 	if a.primaryChatID == 0 || a.tidyRunning || sameCalendarDay(a.state.LastTidyAt, now) {
 		return
 	}
+	if !a.lastTidyAttempt.IsZero() && now.Sub(a.lastTidyAttempt) < reminderCooldown {
+		return
+	}
+	a.lastTidyAttempt = now
 	a.startMemoryPassLocked(a.primaryChatID, now)
 }
 
@@ -272,7 +280,7 @@ func (a *app) triggerIdleConsolidation(chatKey string, chatID int64, gen int) {
 	if a.root.Err() != nil || a.gen[chatKey] != gen {
 		return
 	}
-	if _, busy := a.runs[chatKey]; busy {
+	if a.chatBusyLocked(chatKey) {
 		return
 	}
 	a.startRunLocked(chatKey, false, func(ctx context.Context, runGen int) {

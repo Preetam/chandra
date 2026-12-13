@@ -114,25 +114,57 @@ func heartbeatRanRecently(lastAt int64, now time.Time) bool {
 }
 
 func (a *app) checkDueRemindersAt(now time.Time) bool {
-	if !hasDueReminder(a.layout.RemindersMD, now) {
+	due := dueReminders(a.layout.RemindersMD, now, a.primaryChatID)
+	if len(due) == 0 {
 		return false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.primaryChatID == 0 || withinCooldown(a.lastReminderAt, now, attemptCooldown) {
+	triggeredPrimary := false
+	today := now.Format("2006-01-02")
+	for _, r := range due {
+		if !a.launchReminderLocked(r, now, today) {
+			continue
+		}
+		if r.chatID == a.primaryChatID {
+			triggeredPrimary = true
+		}
+	}
+	return triggeredPrimary
+}
+
+func (a *app) launchReminderLocked(r dueReminder, now time.Time, today string) bool {
+	if !a.allowedChatID(r.chatID) {
 		return false
 	}
-	chatKey := strconv.FormatInt(a.primaryChatID, 10)
-	if a.slotLocked(chatKey).busy() {
+	chatKey := strconv.FormatInt(r.chatID, 10)
+	slot := a.slotLocked(chatKey)
+	if r.dailyKey != "" && slot.dailyFired[r.dailyKey] == today {
 		return false
 	}
-	a.lastReminderAt = now
-	chatID := a.primaryChatID
+	if withinCooldown(slot.lastReminderAt, now, attemptCooldown) || slot.busy() {
+		return false
+	}
+	slot.lastReminderAt = now
+	chatID, dailyKey := r.chatID, r.dailyKey
 	a.startRunLocked(chatKey, false, func(ctx context.Context, gen int) {
-		a.runReminderTurn(ctx, chatKey, chatID, gen, now)
+		a.runReminderTurn(ctx, chatKey, chatID, gen, now, dailyKey)
 	})
 	return true
+}
+
+// allowedChatID ensures reminder lines with chat:<id> can only target an
+// authorized private user chat or the configured shared group.
+func (a *app) allowedChatID(chatID int64) bool {
+	if chatID == 0 {
+		return false
+	}
+	if a.groupID != 0 && chatID == a.groupID {
+		return true
+	}
+	_, ok := a.allowed[chatID]
+	return ok
 }
 
 func (a *app) checkNightlyTidyAt(now time.Time) {
@@ -323,23 +355,36 @@ func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64
 	}
 }
 
-func (a *app) runReminderTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time) {
+func (a *app) runReminderTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time, dailyKey string) {
 	reminders := a.workspace.Load("notes/reminders.md")
 	if reminders == "" {
 		return
 	}
-	_ = a.runSystemTurn(ctx, systemTurn{
+	ok := a.runSystemTurn(ctx, systemTurn{
 		chatKey:   chatKey,
 		chatID:    chatID,
 		gen:       gen,
 		now:       now,
 		channel:   "reminder",
-		prompt:    agent.BuildReminderPrompt(now, reminders),
+		prompt:    agent.BuildReminderPrompt(now, chatID, chatID == a.primaryChatID, reminders),
 		marker:    fmt.Sprintf("[Reminder] Current time: %s", now.Format("Monday, Jan 02, 2006 15:04 MST")),
 		effort:    agent.EffortMax,
 		timeout:   agent.TurnTimeout,
 		silentLog: "reminder check completed silently",
 	})
+	if ok && dailyKey != "" {
+		a.recordDailyReminderDone(chatKey, dailyKey, now.Format("2006-01-02"))
+	}
+}
+
+func (a *app) recordDailyReminderDone(chatKey, dailyKey, today string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	slot := a.slotLocked(chatKey)
+	if slot.dailyFired == nil {
+		slot.dailyFired = map[string]string{}
+	}
+	slot.dailyFired[dailyKey] = today
 }
 
 type systemTurn struct {

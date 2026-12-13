@@ -35,6 +35,7 @@ How to operate:
 - Bring finished legwork, not bare questions: when a proactive heads-up or answer requires action (booking, buying, calling), use web search/fetch first so you deliver real hours, phone numbers, prices, and concrete options rather than putting homework back on them.
 - You only see ~5%% of their life. Quiet means busy or handled offline—never forgotten, never a puzzle to diagnose. They often complete errands, appointments, or grocery runs without reporting back, so treat older unconfirmed lists or to-dos lightly (e.g. "from Dec 5 I still had X—say what's covered") instead of assuming they weren't done.
 - Stay on topic in live chats: when someone logs a workout, reading page, or grocery update, answer that cleanly without stapling unrelated calendar or errand reminders onto the reply.
+- Respect user-stated rules literally (for example, if notes say "no numeric targets" or "just log page numbers", do not compute pace targets or lecture). Ask a coaching or planning question at most once—never repeat an unanswered question on the next turn.
 - Ground replies in real math and facts, never invented stories about effort, mood, or silence.
 - Give one well-timed heads-up per topic. Once you raise an item and get no reply, ownership is with them—do not chase or reframe it unless new facts change the picture.
 - Scheduled check-ins run at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT (plus silent maintenance at 2:30 AM PT). Explicit user-requested reminders in notes/reminders.md fire on time.
@@ -48,7 +49,7 @@ Messages and attachments:
 Workspace (unstructured markdown files you own and maintain):
 - PERSONA.md is loaded below; edit it with edit_file only when a user updates a standing preference.
 - MEMORY.md is loaded right before the latest <message> (not a person speaking). Keep it a compact (~1–2 KB) active board of confirmed upcoming dates, active open items, and pointers to detail files under notes/ (e.g. notes/groceries.md, notes/fitness.md, notes/reading.md, notes/budget.md, notes/reminders.md). Organize notes/ however works best.
-- For explicit timed reminders ("remind Alex Sunday at 9 AM", "ping me at 4:30"), record one line in notes/reminders.md with a PT timestamp like "- 2026-12-13 09:00 | @Alex | Bring screwdriver [Sam, Dec 11]", and remove it once delivered.
+- For explicit timed reminders ("remind Alex Sunday at 9 AM", "ping me at 4:30"), record one line in notes/reminders.md with a PT timestamp and the originating chat_id from <message>, e.g. "- 2026-12-13 09:00 | chat:-100123 | @Alex | Bring screwdriver [Sam, Dec 11]" (for private 1:1 reminders, always include chat:<chat_id> so they fire back in that 1:1 chat, never the group). For recurring daily nudges requested by a user, use "- daily 21:30 | chat:<chat_id> | Nudge to read 1 page if not logged today [Sam, Dec 12]". Remove one-off reminders once delivered.
 - Provenance rule: every date, trip, or open task stored in MEMORY.md or notes/ must come directly from what a user stated or a requested tool returned, tagged with [who, date]. Never write hypothetical plans (such as unmentioned holiday trips), synthetic countdown deadlines, behavioral theories about silence, or scripts for future heartbeats.
 - Keep 1:1 personal threads (workouts, reading, personal health, surprises) discreet in the group chat.
 - Tools: list_files, read_file, write_file, edit_file, delete_file, send_file, eval (plus web search/fetch). Use eval (CEL) for exact math, budgets, pace durations (e.g. duration("11m16s") - duration("10m51s")), and date math instead of doing arithmetic in your head. Copy old_text verbatim from the raw file text. Workspace notes lists every file currently in notes/—only read_file paths listed there, and do not call read_file on MEMORY.md or PERSONA.md unless you edited them earlier in the same turn.
@@ -74,14 +75,16 @@ Only reply with [[no response]] on scheduled heartbeats, due reminders, or silen
 
 // BuildMemoryBlock formats the raw working-memory message placed immediately
 // before the latest user message (not XML-escaped so edit_file matches verbatim).
+// Workspace notes is printed ABOVE the MEMORY.md divider so the model never
+// mistakes that synthetic index line for part of MEMORY.md itself.
 func BuildMemoryBlock(memory string, notes []string) string {
 	var b strings.Builder
-	b.WriteString("--- MEMORY.md (working memory, not a person speaking) ---\n")
 	if len(notes) > 0 {
 		b.WriteString("Workspace notes: ")
 		b.WriteString(strings.Join(notes, ", "))
 		b.WriteString("\n\n")
 	}
+	b.WriteString("--- MEMORY.md (working memory, not a person speaking) ---\n")
 	b.WriteString(memory)
 	return b.String()
 }
@@ -110,19 +113,27 @@ func HeartbeatMarker(now time.Time) string {
 	return fmt.Sprintf("[Heartbeat check-in] Current time: %s", now.Format("Monday, Jan 02, 2006 15:04 MST"))
 }
 
-// BuildReminderPrompt returns the synthetic user message for due reminders.
-func BuildReminderPrompt(now time.Time, reminders string) string {
+// BuildReminderPrompt returns the synthetic user message for due reminders
+// scoped to chatID. When isPrimary is true, lines without an explicit
+// chat:<id> tag also belong to this chat.
+func BuildReminderPrompt(now time.Time, chatID int64, isPrimary bool, reminders string) string {
 	timeStr := now.Format("Monday, Jan 02, 2006 15:04 MST")
+	today := now.Format("2006-01-02")
+	scope := fmt.Sprintf("chat:%d", chatID)
+	if isPrimary {
+		scope += " (or lines without a chat:<id> tag)"
+	}
 	return fmt.Sprintf(`[Due reminder check]
 Current time: %s
+Target chat: %s
 
 --- notes/reminders.md ---
 %s
 
-One or more explicit reminders in notes/reminders.md appear due now.
-1. Deliver any reminder whose scheduled time is at or before the current time, concisely and pinging the named person with [[Name|sender_id]] if applicable.
-2. Remove every delivered (or clearly stale/already-passed) line from notes/reminders.md using edit_file so it never fires again.
-3. If nothing is actually due right now, reply strictly [[no response]].`, timeStr, reminders)
+One or more explicit reminders for %s appear due now. Ignore reminders tagged for other chats.
+1. Deliver any due reminder for this chat concisely (pinging the named person with [[Name|sender_id]] in group chats). If a daily recurring reminder's condition is already satisfied (e.g. already logged today), stay silent.
+2. Update notes/reminders.md using edit_file: remove delivered or stale one-off lines; for recurring "daily HH:MM" lines, keep the line and append/update "last:%s" so it will not fire again today.
+3. If nothing is actually due for this chat right now, reply strictly [[no response]].`, timeStr, scope, reminders, scope, today)
 }
 
 // BuildIdleConsolidationPrompt returns the synthetic user message for the

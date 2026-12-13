@@ -501,3 +501,27 @@ func TestHeartbeatRetryCooldownPreventsStorm(t *testing.T) {
 
 	require.Equal(t, 1, llm.calls())
 }
+
+func TestPrivateDailyReminderRoutesTo1on1AndFiresOncePerDay(t *testing.T) {
+	llm := newMockLLM(t)
+	llm.On("ChatCompletion", mock.Anything, reqContaining("Target chat: chat:7")).Return(textResp("Read 1 page tonight."), nil).Once()
+
+	a, bot, layout := testApp(t, llm, -100)
+	require.NoError(t, os.WriteFile(layout.RemindersMD, []byte("- daily 21:30 | chat:7 | Read 1 page\n"), 0o600))
+	// Must deliver to private chat 7, not primary group -100.
+	bot.On("SendMessage", int64(7), "Read 1 page tonight.").Return(nil).Once()
+
+	loc := agent.LoadTimezone()
+	a.checkScheduleAt(time.Date(2026, time.December, 12, 21, 29, 0, 0, loc))
+	a.wg.Wait()
+	require.Equal(t, 0, llm.calls())
+
+	a.checkScheduleAt(time.Date(2026, time.December, 12, 21, 30, 0, 0, loc))
+	a.wg.Wait()
+	require.Equal(t, 1, llm.calls())
+
+	// Even past the 10m cooldown inside the 30m window, daily rule must not fire a second time today.
+	a.checkScheduleAt(time.Date(2026, time.December, 12, 21, 45, 0, 0, loc))
+	a.wg.Wait()
+	require.Equal(t, 1, llm.calls())
+}

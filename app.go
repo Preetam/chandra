@@ -48,13 +48,15 @@ type chatRun struct {
 //     checks slot.batchSeq == seq so a timer callback that raced with a newer
 //     message or /cancel exits without touching the newer timer handle.
 type chatSlot struct {
-	gen        int
-	run        *chatRun
-	queue      []telegram.Update
-	pending    []telegram.Update
-	batchTimer *time.Timer
-	batchSeq   int
-	idleTimer  *time.Timer
+	gen            int
+	run            *chatRun
+	queue          []telegram.Update
+	pending        []telegram.Update
+	batchTimer     *time.Timer
+	batchSeq       int
+	idleTimer      *time.Timer
+	lastReminderAt time.Time
+	dailyFired     map[string]string // dailyKey -> YYYY-MM-DD last completed
 }
 
 func (s *chatSlot) busy() bool {
@@ -148,7 +150,6 @@ type app struct {
 	idleDelay            time.Duration
 	batchDelay           time.Duration
 	tidyRunning          bool
-	lastReminderAt       time.Time
 	lastHeartbeatAttempt time.Time
 	lastTidyAttempt      time.Time
 	chats                map[string]*chatSlot

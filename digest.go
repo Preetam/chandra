@@ -4,6 +4,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,36 +17,104 @@ const (
 	nightlyDigestMaxAge  = 36 * time.Hour
 )
 
-var reminderTimeRe = regexp.MustCompile(`\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\b`)
+var (
+	reminderTimeRe  = regexp.MustCompile(`\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\b`)
+	dailyReminderRe = regexp.MustCompile(`(?i)\bdaily\s+(\d{2}):(\d{2})\b`)
+	reminderChatRe  = regexp.MustCompile(`\bchat:(-?\d+)\b`)
+)
 
-// hasDueReminder scans notes/reminders.md for any open checklist line with a
-// YYYY-MM-DD HH:MM timestamp at or before now. It uses zero tokens so the
-// 1-minute scheduler stays completely free when nothing is due.
-func hasDueReminder(path string, now time.Time) bool {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	loc := now.Location()
-	for line := range strings.SplitSeq(string(b), "\n") {
-		if lineHasDueReminder(line, now, loc) {
-			return true
-		}
-	}
-	return false
+const dailyReminderWindow = 30 * time.Minute
+
+type dueReminder struct {
+	chatID   int64
+	dailyKey string // non-empty for daily HH:MM rules (e.g. "daily 21:30")
 }
 
-func lineHasDueReminder(line string, now time.Time, loc *time.Location) bool {
+// dueReminders scans notes/reminders.md for any open bullet line due at now:
+// either a one-off "YYYY-MM-DD HH:MM" timestamp at or before now, or a
+// recurring "daily HH:MM" rule within dailyReminderWindow of today's HH:MM
+// that is not already stamped with today's "last:YYYY-MM-DD". Lines without
+// an explicit "chat:<id>" tag default to defaultChat. Zero tokens are spent
+// when nothing is due.
+func dueReminders(path string, now time.Time, defaultChat int64) []dueReminder {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	loc := now.Location()
+	var due []dueReminder
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if r, ok := parseDueReminderLine(line, now, loc, defaultChat); ok {
+			due = append(due, r)
+		}
+	}
+	return due
+}
+
+// hasDueReminder reports whether path has at least one due reminder at now.
+func hasDueReminder(path string, now time.Time) bool {
+	return len(dueReminders(path, now, 0)) > 0
+}
+
+func parseDueReminderLine(line string, now time.Time, loc *time.Location, defaultChat int64) (dueReminder, bool) {
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "-") || strings.HasPrefix(strings.ToLower(trimmed), "- [x]") {
-		return false
+		return dueReminder{}, false
 	}
-	m := reminderTimeRe.FindStringSubmatch(trimmed)
+	chatID := reminderTargetChat(trimmed, defaultChat)
+	if dailyKey, ok := matchDueDailyReminder(trimmed, now, loc); ok {
+		return dueReminder{chatID: chatID, dailyKey: dailyKey}, true
+	}
+	if matchDueOneOffReminder(trimmed, now, loc) {
+		return dueReminder{chatID: chatID}, true
+	}
+	return dueReminder{}, false
+}
+
+func reminderTargetChat(line string, defaultChat int64) int64 {
+	m := reminderChatRe.FindStringSubmatch(line)
+	if len(m) < 2 {
+		return defaultChat
+	}
+	id, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || id == 0 {
+		return defaultChat
+	}
+	return id
+}
+
+func matchDueOneOffReminder(line string, now time.Time, loc *time.Location) bool {
+	m := reminderTimeRe.FindStringSubmatch(line)
 	if len(m) < 2 {
 		return false
 	}
 	ts, err := time.ParseInLocation("2006-01-02 15:04", m[1], loc)
 	return err == nil && !ts.After(now)
+}
+
+func matchDueDailyReminder(line string, now time.Time, loc *time.Location) (string, bool) {
+	m := dailyReminderRe.FindStringSubmatch(line)
+	if len(m) < 3 || strings.Contains(line, "last:"+now.Format("2006-01-02")) {
+		return "", false
+	}
+	hh, mm, ok := parseClockHHMM(m[1], m[2])
+	if !ok {
+		return "", false
+	}
+	sched := time.Date(now.Year(), now.Month(), now.Day(), hh, mm, 0, 0, loc)
+	if now.Before(sched) || !now.Before(sched.Add(dailyReminderWindow)) {
+		return "", false
+	}
+	return "daily " + m[1] + ":" + m[2], true
+}
+
+func parseClockHHMM(hStr, mStr string) (int, int, bool) {
+	hh, err1 := strconv.Atoi(hStr)
+	mm, err2 := strconv.Atoi(mStr)
+	if err1 != nil || err2 != nil || hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+		return 0, 0, false
+	}
+	return hh, mm, true
 }
 
 type chatDigest struct {

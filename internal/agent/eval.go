@@ -286,8 +286,9 @@ func evalTool() Tool {
 	return Tool{
 		Name: ToolEval,
 		Description: "Evaluate a CEL expression for exact math, budgets, pace/durations, or date math. " +
-			"Use consistent numeric types (e.g. 12684.15 - 4150.0, double(x) / 7.0) and CEL comprehension syntax list.map(x, expr) (not JS =>). " +
-			"Helpers: days(n) (int or double) for day durations (timestamp(...) + days(18)), days_between(startTs, endTs), " +
+			"Use consistent numeric types (e.g. 12684.15 - 4150.0, double(x) / 7.0), RFC3339 timestamps (e.g. days_between(timestamp(\"2026-10-01T00:00:00Z\"), now), NOT JS Date or date()), " +
+			"and CEL comprehension syntax list.map(x, expr) (not JS =>). " +
+			"Helpers: days(n) (int or double) for day durations (timestamp(\"2026-10-01T00:00:00Z\") + days(18)), days_between(startTs, endTs), " +
 			"avg([duration(\"11m16s\"), duration(\"9m31s\")]) or avg([1.0, 2.0]), duration(\"11m16s\") - duration(\"10m51s\"), " +
 			"now (current PT timestamp), math.round/floor/ceil/abs/sqrt/greatest/least, and cel.bind.",
 		Parameters: RequiredProps(

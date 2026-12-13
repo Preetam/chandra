@@ -131,8 +131,8 @@ func BuildIdleConsolidationPrompt(now time.Time) string {
 	return fmt.Sprintf(`[Post-chat memory consolidation]
 Current time: %s
 
-This is a silent post-chat pass running on top of the conversation above. Do not send a user-facing message, and do not touch PERSONA.md.
-1. Reconcile sourced facts from the recent turns above into MEMORY.md and relevant notes/<topic>.md files, tagging new facts, dates, or tasks with [who, date].
+This is a silent post-chat pass running on top of the conversation above. Do not send a user-facing message.
+1. Reconcile sourced facts from the recent turns above into MEMORY.md and relevant notes/<topic>.md files, tagging new facts, dates, or tasks with [who, date]. Update PERSONA.md only if a user confirmed a durable household pattern or standing preference.
 2. Move bulky details (groceries, reading log, fitness log, travel estimates, doctor/vendor info) into notes/<topic>.md so MEMORY.md stays compact (~1–2 KB). Never add a pointer to a notes/ file without writing the referenced details there first.
 3. Delete any unsourced guesses, hypothetical plans, or synthetic deadlines. Batch reads and edits cleanly, touch only files relevant to this chat, and call edit_file/write_file only if changes are needed. Then reply strictly with [[no response]].`, timeStr)
 }
@@ -143,8 +143,8 @@ func BuildNightlyPrompt(now time.Time) string {
 	return fmt.Sprintf(`[Nightly memory maintenance]
 Current time: %s
 
-This is your silent 2:30 AM pass to keep MEMORY.md and notes/ accurate, sourced, and lean. Recent human conversations from every chat follow. Do not send a user-facing message, and do not touch PERSONA.md.
-1. Reconcile sourced facts: check recent human messages against MEMORY.md and notes/. Update anything completed, decided, or changed everywhere it appears, tagging new facts, dates, or tasks with [who, date].
+This is your silent 2:30 AM pass to keep MEMORY.md and notes/ accurate, sourced, and lean. Recent human conversations from every chat follow. Do not send a user-facing message.
+1. Reconcile sourced facts: check recent human messages against MEMORY.md and notes/. Update anything completed, decided, or changed everywhere it appears, tagging new facts, dates, or tasks with [who, date]. Update PERSONA.md only if a user explicitly confirmed a durable household pattern or standing preference.
 2. Prune passed dates and stale one-off items: assume unreported past calendar entries, errands, and week-old grocery/shopping runs were handled offline and drop them instead of keeping "unreported" post-mortems. Remove finished one-off files under notes/ with delete_file (and remove their pointers from MEMORY.md).
 3. Keep MEMORY.md compact (~1–2 KB): move bulky reference details (groceries, reading queue, fitness history, budget tables, vendor numbers) into notes/<topic>.md and keep concise pointers in MEMORY.md.
 4. Audit for provenance: delete any unsourced speculation, hypothetical plans nobody mentioned (such as unmentioned holiday trips), synthetic countdown deadlines, heartbeat scripts, missed-day counts, or theories about silence. Never invent new calendar entries or derived deadlines.

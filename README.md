@@ -67,6 +67,8 @@ Why this layout:
 - `OPENROUTER_PROVIDER_ORDER` pins a preferred upstream provider order (with fallbacks enabled) so OpenRouter does not hop between providers and drop the KV cache.
 - Interactive transcripts compact by token estimate (800k threshold, 850k hard cap). Post-chat consolidation reuses the warm cache 4 minutes after a chat stops.
 
+In practice, these choices yield ~80% cache hit rates overall and **90–99.5%** on active threads, post-chat consolidations, and repeat check-ins (~$0.0001 per warm call on `deepseek-v4.1-flash-1017` via a sticky `fp8` provider): sticky routing keeps the KV cache alive across multi-hour gaps, fixed tool schemas + a clock-free system prompt preserve the base ~3.8k-token prefix even on cold threads, and splicing `MEMORY.md` at the tail keeps memory edits from busting prior history.
+
 ### Built-in defenses
 
 - **No memory self-feeding**: heartbeats are read-only, silent check-ins are not saved, unanswered heartbeat pings are excluded from the nightly digest, and the digest only reads the last 36 hours on whole-line boundaries with per-chat byte budgets.

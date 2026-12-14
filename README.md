@@ -4,6 +4,17 @@ Private Telegram assistant in a single Go binary. It keeps per-chat history in `
 
 ## How it works
 
+```mermaid
+flowchart LR
+    TG["Telegram<br/>(text, photo, file, voice)"] -->|"1.5s burst batch"| Slot["Per-chat chatSlot<br/>(queue + preemption)"]
+    Slot --> Engine["Agent Engine<br/>(OpenRouter + tools)"]
+    Engine -->|"reply + files"| TG
+    Engine <-->|"read / write / edit / delete"| WS["Markdown Workspace<br/>PERSONA.md · MEMORY.md · notes/"]
+    Engine -->|"append turn"| State["state.json"]
+    Sched["Scheduler<br/>heartbeats · reminders · 2:30 AM tidy"] --> Slot
+    Slot -.->|"4 min silence<br/>(warm cache)"| Engine
+```
+
 ### Chats and media
 
 Only Telegram users listed in `TELEGRAM_USER_IDS` can talk to the bot. Each user gets a private chat; if `TELEGRAM_GROUP_ID` is set, those same users share one group thread.
@@ -48,26 +59,30 @@ To ping someone in a group chat, the model writes `[[Alex|1000000001]]`, which C
 
 ### Prompt caching
 
-LLM providers cache the longest identical leading prefix of a request. Chandra orders every request to keep that prefix stable:
+LLM providers cache the longest identical leading prefix of a request. Chandra orders every request so the stable prefix comes first and everything that changes sits at the tail:
 
-```text
-1. Tool definitions                         (same on every turn, including read-only heartbeats)
-2. System prompt: static rules + PERSONA.md (no clock)
-3. Prior transcript: messages 0 .. N-1      (append-only; old photos are not re-attached)
-4. MEMORY.md + list of notes/ files         (inserted right before the latest message)
-5. Latest user <message> (+ arriving photo) (only uncached suffix)
-6. Tool rounds for this turn                (cached across rounds)
+```mermaid
+flowchart LR
+    subgraph Cached["Cached prefix (byte-identical across turns)"]
+        direction LR
+        T["1. Tool schemas<br/>(same even on read-only checks)"] --> S["2. System prompt<br/>static rules + PERSONA.md<br/>(no clock)"] --> H["3. Prior transcript<br/>messages 0..N-1<br/>(no old photos)"]
+    end
+    subgraph Tail["Uncached tail (changes per turn)"]
+        direction LR
+        M["4. MEMORY.md<br/>+ notes/ list"] --> U["5. Latest message<br/>(+ arriving photo)"] --> R["6. Tool rounds<br/>(cached within turn)"]
+    end
+    H --> M
 ```
 
 Why this layout:
 
 - No clock or `MEMORY.md` in the system prompt, so time passing or editing memory never invalidates the cached transcript.
-- Read-only heartbeats send the same tool schemas as live chats and block `write_file`/`edit_file` at execution time instead of altering the tool list at token 0.
+- Read-only heartbeats send the same tool schemas as live chats and reject `write_file`/`edit_file`/`delete_file` at execution time instead of changing token 0.
 - Photos attach only on their arrival turn so earlier user messages never change bytes.
-- `OPENROUTER_PROVIDER_ORDER` pins a preferred upstream provider order (with fallbacks enabled) so OpenRouter does not hop between providers and drop the KV cache.
+- `OPENROUTER_PROVIDER_ORDER` pins a preferred upstream provider order (with fallbacks enabled) so OpenRouter stays on one KV cache.
 - Interactive transcripts compact by token estimate (800k threshold, 850k hard cap). Post-chat consolidation reuses the warm cache 4 minutes after a chat stops.
 
-In practice, these choices yield ~80% cache hit rates overall and **90–99.5%** on active threads, post-chat consolidations, and repeat check-ins (~$0.0001 per warm call on `deepseek-v4.1-flash-1017` via a sticky `fp8` provider): sticky routing keeps the KV cache alive across multi-hour gaps, fixed tool schemas + a clock-free system prompt preserve the base ~3.8k-token prefix even on cold threads, and splicing `MEMORY.md` at the tail keeps memory edits from busting prior history.
+In practice, this keeps ~80–85% of prompt tokens cached overall (90–99% on active threads and repeat check-ins).
 
 ### Built-in defenses
 

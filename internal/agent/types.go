@@ -16,7 +16,7 @@ const (
 	// Timezone is the household's local IANA timezone.
 	Timezone = "America/Los_Angeles"
 	// DefaultModel is used when OPENROUTER_MODEL is unset.
-	DefaultModel = "deepseek/deepseek-v4.1-flash-1017"
+	DefaultModel = "deepseek/deepseek-v4.1-flash-1214"
 	// TokenThreshold triggers thread summarization (leaving ~200K buffer under 1M context).
 	TokenThreshold = 800_000
 	// MaxTranscriptTokens is the hard persisted token ceiling if summarization fails.

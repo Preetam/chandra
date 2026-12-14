@@ -4,18 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/Preetam/chandra/internal/agent"
 	"github.com/Preetam/chandra/openrouter"
 )
-
-// defaultProviderOrder prefers cache-friendly, fp8-first OpenRouter slugs so
-// consecutive turns stay sticky to one upstream provider without sacrificing
-// model quality or cache-read pricing.
-var defaultProviderOrder = []string{"cohere", "deepinfra", "deepseek", "fireworks", "relace"}
 
 type envConfig struct {
 	BotToken    string
@@ -111,22 +105,13 @@ func parseGroupID(s string) (int64, error) {
 	return id, nil
 }
 
-// parseProviderConfig parses OPENROUTER_PROVIDER_ORDER. An empty value selects
-// defaultProviderOrder with fallbacks enabled so consecutive turns stay sticky
-// to one upstream provider (preserving prefix cache hits) while automatically
-// failing over during provider outages. "auto" or "none" delegates routing
-// completely to OpenRouter.
+// parseProviderConfig parses an optional OPENROUTER_PROVIDER_ORDER override.
+// When unset (or "auto"/"none"), routing stays provider-agnostic so OpenRouter
+// selects the best cache-sticky endpoint for whichever model is configured.
 func parseProviderConfig(raw string) *openrouter.ProviderConfig {
 	raw = strings.TrimSpace(raw)
-	if strings.EqualFold(raw, "auto") || strings.EqualFold(raw, "none") {
+	if raw == "" || strings.EqualFold(raw, "auto") || strings.EqualFold(raw, "none") {
 		return nil
-	}
-	allow := true
-	if raw == "" {
-		return &openrouter.ProviderConfig{
-			Order:          slices.Clone(defaultProviderOrder),
-			AllowFallbacks: &allow,
-		}
 	}
 	var order []string
 	for part := range strings.SplitSeq(raw, ",") {
@@ -137,5 +122,6 @@ func parseProviderConfig(raw string) *openrouter.ProviderConfig {
 	if len(order) == 0 {
 		return nil
 	}
+	allow := true
 	return &openrouter.ProviderConfig{Order: order, AllowFallbacks: &allow}
 }

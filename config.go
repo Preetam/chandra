@@ -105,13 +105,22 @@ func parseGroupID(s string) (int64, error) {
 	return id, nil
 }
 
-// parseProviderConfig parses an optional OPENROUTER_PROVIDER_ORDER override.
-// When unset (or "auto"/"none"), routing stays provider-agnostic so OpenRouter
-// selects the best cache-sticky endpoint for whichever model is configured.
+// defaultProviderOrder keeps consecutive turns on one upstream so the ~23K-token
+// prompt prefix stays cached. Unpinned routing spread deepseek-v4.1-flash-1214
+// across ~10 providers (many fp4) and cut the cache hit rate from 82% to 68%;
+// these held their caches best in production logs (Dec 2026).
+var defaultProviderOrder = []string{"cloudflare", "together", "deepinfra", "fireworks", "cohere"}
+
+// parseProviderConfig parses OPENROUTER_PROVIDER_ORDER. Unset selects
+// defaultProviderOrder; "auto" or "none" hands routing entirely to OpenRouter.
+// Fallbacks stay enabled so a provider outage never blocks a turn.
 func parseProviderConfig(raw string) *openrouter.ProviderConfig {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.EqualFold(raw, "auto") || strings.EqualFold(raw, "none") {
+	if strings.EqualFold(raw, "auto") || strings.EqualFold(raw, "none") {
 		return nil
+	}
+	if raw == "" {
+		raw = strings.Join(defaultProviderOrder, ",")
 	}
 	var order []string
 	for part := range strings.SplitSeq(raw, ",") {

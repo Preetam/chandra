@@ -15,10 +15,10 @@ const DefaultHeartbeatMarkdown = `# Heartbeat checkpoints
 
 Slot focuses (PT). Silence is the default; speak only when a confirmed fact in MEMORY.md warrants interrupting.
 
-- **07:30 PT (Morning):** Today's confirmed schedule, handoffs, and same-day prep.
+- **07:30 PT (Morning):** Today's confirmed schedule, handoffs, and same-day prep; always a day-of reminder for any appointment today.
 - **12:00 PT (Midday):** Active morning threads or errands that need unblocking.
 - **15:00 PT (Afternoon):** Same-day pickups or time-sensitive afternoon items.
-- **19:30 PT (Evening):** Confirmed prep needed tonight for tomorrow.
+- **19:30 PT (Evening):** Always a day-before reminder for any appointment tomorrow, plus confirmed prep needed tonight.
 - **23:00 PT (Night):** Only something that truly has to happen tonight or first thing tomorrow.
 `
 
@@ -89,11 +89,12 @@ Current time: %s
 
 Review PERSONA.md, MEMORY.md (already loaded above), recent messages, and the slot focus above as Chief of Staff. Only read_file notes listed in Workspace notes when relevant (for example, check notes/supplies.md on morning check-ins if it exists).
 1. Speak up ONLY when one of these confirmed triggers applies and has not already been raised unanswered in recent messages:
+   - Appointment reminders (exempt from the unanswered rule): on the 7:30 PM check-in, a confirmed appointment tomorrow; on the 7:30 AM check-in, a confirmed appointment today. Give one short line with time, place, and anything to bring or settle first (phone number ready to tap). Send each of these two reminders at most once per appointment, even if it was mentioned earlier.
    - A confirmed, user-stated calendar event within 24–48h, or an expiring benefit/booking cutoff (such as FSA or a notice/cancellation window) within ~2 weeks where lead time matters.
    - A tracked household consumable in notes/supplies.md whose burn-rate math (computed with eval) puts it at ~2 days or less remaining—frame lightly ("unless you already restocked") and name the exact brand/size.
 2. Bring finished legwork, not bare questions: if an action is needed (booking, buying, calling, spending expiring FSA), use web search/fetch or concrete options first so your message is immediately actionable rather than putting homework back on them.
 3. Respect the ~5%% open world: assume they handle most errands, general grocery lists, and past items offline without reporting back. Never proactively nag on general grocery lists or unconfirmed status checks, and never invent trips or treat unmentioned holidays as pending decisions.
-4. Stay silent (reply strictly [[no response]]) when none of the above triggers apply, or when you already raised the same item unanswered—never repeat or reframe an unanswered ping even as the date approaches.`, timeStr, heartbeat)
+4. Stay silent (reply strictly [[no response]]) when none of the above triggers apply, or when you already raised the same item unanswered—never repeat or reframe an unanswered ping as the date approaches, except for the day-before and day-of appointment reminders above.`, timeStr, heartbeat)
 }
 
 // HeartbeatMarker returns the compact line stored in state.json when a heartbeat speaks.

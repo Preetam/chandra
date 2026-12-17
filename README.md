@@ -79,7 +79,7 @@ Why this layout:
 - No clock or `MEMORY.md` in the system prompt, so time passing or editing memory never invalidates the cached transcript.
 - Read-only heartbeats send the same tool schemas as live chats and reject `write_file`/`edit_file`/`delete_file` at execution time instead of changing token 0.
 - Photos attach only on their arrival turn so earlier user messages never change bytes.
-- Optional `OPENROUTER_PROVIDER_ORDER` lets you pin preferred upstream providers (with fallbacks enabled); when unset, routing is provider-agnostic and uses OpenRouter's default cache-aware routing.
+- Provider routing is pinned to a cache-friendly order (`cloudflare,together,deepinfra,fireworks,cohere`, fallbacks enabled) so consecutive turns stay on one upstream. Override with `OPENROUTER_PROVIDER_ORDER`, or set it to `auto` to let OpenRouter route freely.
 - Interactive transcripts compact by token estimate (800k threshold, 850k hard cap). Post-chat consolidation reuses the warm cache 4 minutes after a chat stops.
 
 In practice, this keeps ~80–85% of prompt tokens cached overall (90–99% on active threads and repeat check-ins).
@@ -111,7 +111,7 @@ export TELEGRAM_USER_IDS="123456789"         # comma-separated for multiple user
 # Optional
 export TELEGRAM_GROUP_ID="-1001234567890"
 export OPENROUTER_MODEL="deepseek/deepseek-v4.1-flash-1214"
-export OPENROUTER_PROVIDER_ORDER=""          # optional comma-separated OpenRouter provider slugs
+export OPENROUTER_PROVIDER_ORDER=""          # optional: comma-separated provider slugs, or "auto"
 export CHANDRA_DATA_DIR="data"
 
 go run .

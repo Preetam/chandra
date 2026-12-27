@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Preetam/chandra/internal/agent"
 	"github.com/Preetam/chandra/internal/telegram"
@@ -36,9 +35,9 @@ const (
 	// thinkingKeepAlive re-sends an unchanged draft before Telegram's 30-second
 	// preview lapses, so a slow page fetch does not blank the display.
 	thinkingKeepAlive = 20 * time.Second
-	// thinkingTail is how many characters of reasoning are shown. A turn's
-	// reasoning runs to thousands; the end is the part that is current.
-	thinkingTail = 300
+	// thinkingLimit is how many characters are shown, just under Telegram's
+	// 32,768 for a rich message. Few turns reach it; those lose the beginning.
+	thinkingLimit = 32_000
 	// thinkingDraftID names the turn's draft. Any non-zero value works because
 	// a chat runs one turn at a time.
 	thinkingDraftID = 1
@@ -55,10 +54,11 @@ type thinkingDisplay struct {
 	userID  int64
 	private bool
 
-	// mu guards reasoning and step, which the model's stream reader writes.
-	mu        sync.Mutex
-	reasoning string
-	step      string // the last search or page read
+	// log is the reasoning so far, with a line for each search and page read.
+	// It only grows, so text never moves or vanishes while someone reads it.
+	// The model's stream reader writes it; mu guards it.
+	mu  sync.Mutex
+	log strings.Builder
 
 	// The remaining fields are used only by the run goroutine.
 	shown       string
@@ -73,19 +73,14 @@ func (d *thinkingDisplay) Update(ev openrouter.StreamEvent) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	d.log.WriteString(ev.Reasoning)
+
 	if ev.SearchQuery != "" {
-		d.step = "Searched “" + ev.SearchQuery + "”"
+		d.log.WriteString("→ Searched “" + ev.SearchQuery + "”\n")
 	}
 
 	if u, err := url.Parse(ev.PageURL); err == nil && u.Hostname() != "" {
-		d.step = "Read " + strings.TrimPrefix(u.Hostname(), "www.")
-	}
-
-	// Keep a bounded tail. Cutting mid-rune is harmless: the cut is further
-	// back than the display ever reaches.
-	d.reasoning += ev.Reasoning
-	if keep := 8 * thinkingTail; len(d.reasoning) > 2*keep {
-		d.reasoning = d.reasoning[len(d.reasoning)-keep:]
+		d.log.WriteString("→ Read " + strings.TrimPrefix(u.Hostname(), "www.") + "\n")
 	}
 }
 
@@ -159,46 +154,28 @@ func (d *thinkingDisplay) remove() {
 	}
 }
 
-// html is what the display should show now: a "Thinking…" label, the last
-// search or page read, and the end of the reasoning in a quote. The label and
-// quote are what tell it apart from a reply.
+// html is what the display should show now: a "Thinking…" label with everything
+// so far in a quote. The label and quote are what tell it apart from a reply.
 func (d *thinkingDisplay) html() string {
 	d.mu.Lock()
-	reasoning, step := d.reasoning, d.step
+	text := strings.TrimSpace(d.log.String())
 	d.mu.Unlock()
 
-	label := "Thinking…"
-	if step != "" {
-		label = html.EscapeString(step) + "…"
-	}
-
 	// Only a draft may use Telegram's own thinking block.
-	content := "<i>" + label + "</i>"
+	content := "<i>Thinking…</i>"
 	if d.private {
-		content = "<tg-thinking>" + label + "</tg-thinking>"
+		content = "<tg-thinking>Thinking…</tg-thinking>"
 	}
 
-	if notes := tailWords(reasoning, thinkingTail); notes != "" {
-		content += "<blockquote>" + html.EscapeString(notes) + "</blockquote>"
+	if text == "" {
+		return content
 	}
 
-	return content
-}
-
-// tailWords returns the end of text on one line, at most limit characters long
-// and starting at a whole word.
-func tailWords(text string, limit int) string {
-	words := strings.Fields(text)
-	size := 0
-
-	for i := len(words) - 1; i >= 0; i-- {
-		size += utf8.RuneCountInString(words[i]) + 1
-		if size > limit {
-			return "…" + strings.Join(words[i+1:], " ")
-		}
+	if runes := []rune(text); len(runes) > thinkingLimit {
+		text = "…" + string(runes[len(runes)-thinkingLimit:])
 	}
 
-	return strings.Join(words, " ")
+	return content + "<blockquote>" + strings.ReplaceAll(html.EscapeString(text), "\n", "<br>") + "</blockquote>"
 }
 
 // showThinking lets the person who sent msg watch this turn's reasoning, unless

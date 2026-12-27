@@ -1,0 +1,82 @@
+data: {"type":"response.created","response":{"id":"gen-1798387366-qZkAgyR6UMjHRNrMvc2B","object":"response","created_at":1798387366,"model":"deepseek/deepseek-v4.1-flash-1214","status":"in_progress","completed_at":null,"output":[],"error":null,"incomplete_details":null,"access_programs":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"max_output_tokens":null,"temperature":1,"top_p":1,"presence_penalty":0,"frequency_penalty":0,"top_logprobs":0,"max_tool_calls":5,"metadata":{},"background":false,"previous_response_id":null,"service_tier":"auto","truncation":"disabled","store":false,"instructions":null,"text":{"format":{"type":"text"}},"reasoning":{"effort":"low"},"safety_identifier":null,"prompt_cache_key":null,"prompt_cache_options":null,"usage":null},"sequence_number":0}
+
+data: {"type":"response.in_progress","response":{"id":"gen-1798387366-qZkAgyR6UMjHRNrMvc2B","object":"response","created_at":1798387366,"model":"deepseek/deepseek-v4.1-flash-1214","status":"in_progress","completed_at":null,"output":[],"error":null,"incomplete_details":null,"access_programs":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"max_output_tokens":null,"temperature":1,"top_p":1,"presence_penalty":0,"frequency_penalty":0,"top_logprobs":0,"max_tool_calls":5,"metadata":{},"background":false,"previous_response_id":null,"service_tier":"auto","truncation":"disabled","store":false,"instructions":null,"text":{"format":{"type":"text"}},"reasoning":{"effort":"low"},"safety_identifier":null,"prompt_cache_key":null,"prompt_cache_options":null,"usage":null},"sequence_number":1}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"st_tmp_sr9qxeizsoj","type":"openrouter:web_fetch","status":"in_progress"},"sequence_number":2}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"st_tmp_sr9qxeizsoj","type":"openrouter:web_fetch","status":"completed","url":"https://example.com/","content":"page text","title":"Example Domain","httpStatus":200,"retrieved_at":"2026-12-27T16:02:48.119Z"},"sequence_number":3}
+
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"rs_server_tool_4t0gbuj64ym","type":"reasoning","status":"in_progress","summary":[]},"sequence_number":4}
+
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"rs_server_tool_4t0gbuj64ym","type":"reasoning","status":"completed","summary":[],"encrypted_content":"openrouter-server-tool.eyJzZXJ2ZXJfdG9vbF9jYWxsIjp7InYiOjEsInJlc3VsdCI6ImV4YW1wbGUifX0="},"sequence_number":5}
+
+: 
+
+data: {"type":"response.output_item.added","output_index":2,"item":{"id":"rs_server_tool_round_v93fr8kko3l","type":"reasoning","status":"in_progress","summary":[]},"sequence_number":6}
+
+data: {"type":"response.output_item.done","output_index":2,"item":{"id":"rs_server_tool_round_v93fr8kko3l","type":"reasoning","status":"completed","summary":[],"encrypted_content":"openrouter-server-tool.eyJzZXJ2ZXJfdG9vbF9jYWxsIjp7InYiOjEsInJlc3VsdCI6ImV4YW1wbGUifX0="},"sequence_number":7}
+
+data: {"type":"response.output_item.added","output_index":3,"item":{"id":"rs_tmp_pvvynwdlfe","type":"reasoning","status":"in_progress","summary":[]},"sequence_number":8}
+
+data: {"type":"response.content_part.added","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"part":{"type":"reasoning_text","text":""},"sequence_number":9}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":"The","sequence_number":10}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":" page title","sequence_number":11}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":" is \"Example Domain\".","sequence_number":12}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":" Heading","sequence_number":13}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":" —","sequence_number":14}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":" content doesn't show a heading","sequence_number":15}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":" element explicitly, but the title","sequence_number":16}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":" is \"Example Domain\". Answer","sequence_number":17}
+
+data: {"type":"response.reasoning_text.delta","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"delta":".","sequence_number":18}
+
+data: {"type":"response.reasoning_text.done","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"text":"The page title is \"Example Domain\". Heading — content doesn't show a heading element explicitly, but the title is \"Example Domain\". Answer.","sequence_number":19}
+
+data: {"type":"response.content_part.done","output_index":3,"item_id":"rs_tmp_pvvynwdlfe","content_index":0,"part":{"type":"reasoning_text","text":"The page title is \"Example Domain\". Heading — content doesn't show a heading element explicitly, but the title is \"Example Domain\". Answer."},"sequence_number":20}
+
+data: {"type":"response.output_item.done","output_index":3,"item":{"id":"rs_tmp_pvvynwdlfe","type":"reasoning","status":"completed","content":[{"type":"reasoning_text","text":"The page title is \"Example Domain\". Heading — content doesn't show a heading element explicitly, but the title is \"Example Domain\". Answer."}],"summary":[]},"sequence_number":21}
+
+data: {"type":"response.output_item.added","output_index":4,"item":{"id":"msg_tmp_vjghqrb9s9","type":"message","status":"in_progress","role":"assistant","content":[]},"sequence_number":22}
+
+data: {"type":"response.content_part.added","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]},"sequence_number":23}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":"The page","logprobs":[],"sequence_number":24}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":"'s heading is **","logprobs":[],"sequence_number":25}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":"\"Example Domain\"**","logprobs":[],"sequence_number":26}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":" (page title). The","logprobs":[],"sequence_number":27}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":" fetched content didn","logprobs":[],"sequence_number":28}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":"'t include a distinct","logprobs":[],"sequence_number":29}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":" `<h1>` heading","logprobs":[],"sequence_number":30}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":" element, just the title","logprobs":[],"sequence_number":31}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":" and","logprobs":[],"sequence_number":32}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":" body","logprobs":[],"sequence_number":33}
+
+data: {"type":"response.output_text.delta","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"delta":" text.","logprobs":[],"sequence_number":34}
+
+data: {"type":"response.output_text.done","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"text":"The page's heading is **\"Example Domain\"** (page title). The fetched content didn't include a distinct `<h1>` heading element, just the title and body text.","logprobs":[],"sequence_number":35}
+
+data: {"type":"response.content_part.done","output_index":4,"item_id":"msg_tmp_vjghqrb9s9","content_index":0,"part":{"type":"output_text","text":"The page's heading is **\"Example Domain\"** (page title). The fetched content didn't include a distinct `<h1>` heading element, just the title and body text.","annotations":[],"logprobs":[]},"sequence_number":36}
+
+data: {"type":"response.output_item.done","output_index":4,"item":{"id":"msg_tmp_vjghqrb9s9","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"The page's heading is **\"Example Domain\"** (page title). The fetched content didn't include a distinct `<h1>` heading element, just the title and body text.","annotations":[],"logprobs":[]}]},"sequence_number":37}
+
+data: {"type":"response.completed","response":{"id":"gen-1798387366-qZkAgyR6UMjHRNrMvc2B","object":"response","created_at":1798387366,"model":"deepseek/deepseek-v4.1-flash-1214","status":"completed","completed_at":1798387368,"output":[{"type":"openrouter:web_fetch","id":"st_tmp_sr9qxeizsoj","status":"completed","url":"https://example.com/","content":"page text","title":"Example Domain","httpStatus":200,"retrieved_at":"2026-12-27T16:02:48.119Z"},{"id":"rs_server_tool_4t0gbuj64ym","type":"reasoning","status":"completed","summary":[],"encrypted_content":"openrouter-server-tool.eyJzZXJ2ZXJfdG9vbF9jYWxsIjp7InYiOjEsInJlc3VsdCI6ImV4YW1wbGUifX0="},{"id":"rs_server_tool_round_v93fr8kko3l","type":"reasoning","status":"completed","summary":[],"encrypted_content":"openrouter-server-tool.eyJzZXJ2ZXJfdG9vbF9jYWxsIjp7InYiOjEsInJlc3VsdCI6ImV4YW1wbGUifX0="},{"id":"rs_tmp_pvvynwdlfe","type":"reasoning","status":"completed","content":[{"type":"reasoning_text","text":"The page title is \"Example Domain\". Heading — content doesn't show a heading element explicitly, but the title is \"Example Domain\". Answer."}],"summary":[]},{"id":"msg_tmp_vjghqrb9s9","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"The page's heading is **\"Example Domain\"** (page title). The fetched content didn't include a distinct `<h1>` heading element, just the title and body text.","annotations":[],"logprobs":[]}]}],"error":null,"incomplete_details":null,"access_programs":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"max_output_tokens":null,"temperature":1,"top_p":1,"presence_penalty":0,"frequency_penalty":0,"top_logprobs":0,"max_tool_calls":5,"metadata":{},"background":false,"previous_response_id":null,"service_tier":"auto","truncation":"disabled","store":false,"instructions":null,"text":{"format":{"type":"text"}},"reasoning":{"effort":"low"},"safety_identifier":null,"prompt_cache_key":null,"prompt_cache_options":null,"usage":{"input_tokens":2112,"input_tokens_details":{"cached_tokens":896},"output_tokens":115,"output_tokens_details":{"reasoning_tokens":36},"total_tokens":2227,"cost":0.001175,"cost_details":{"upstream_inference_cost":0.000175,"upstream_inference_input_cost":0.000152,"upstream_inference_output_cost":2.3e-05},"server_tool_use_details":{"tool_calls_requested":1,"tool_calls_executed":1}}},"sequence_number":38}
+
+data: [DONE]
+

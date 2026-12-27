@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"html"
 	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Preetam/chandra/internal/agent"
 	"github.com/Preetam/chandra/internal/telegram"
@@ -15,9 +17,9 @@ import (
 
 // thinkingSender is the part of the Telegram API a thinkingDisplay needs.
 type thinkingSender interface {
-	SendDraft(chatID int64, draftID int, text string) error
-	SendEphemeral(chatID, userID int64, text string) (int, error)
-	EditEphemeral(chatID, userID int64, ephemeralID int, text string) error
+	SendThinkingDraft(chatID int64, draftID int, html string) error
+	SendEphemeral(chatID, userID int64, html string) (int, error)
+	EditEphemeral(chatID, userID int64, ephemeralID int, html string) error
 	DeleteEphemeral(chatID, userID int64, ephemeralID int) error
 }
 
@@ -27,11 +29,12 @@ var (
 )
 
 const (
-	// thinkingRefresh spaces out updates: Telegram throttles edits, and
-	// reasoning arrives in blocks rather than word by word.
-	thinkingRefresh = 2 * time.Second
+	// Reasoning streams word by word. Drafts are made for frequent updates; a
+	// group allows a bot about 20 messages a minute, so it refreshes slower.
+	thinkingDraftRefresh = time.Second
+	thinkingGroupRefresh = 3 * time.Second
 	// thinkingKeepAlive re-sends an unchanged draft before Telegram's 30-second
-	// preview lapses, so a long web search does not blank the display.
+	// preview lapses, so a slow page fetch does not blank the display.
 	thinkingKeepAlive = 20 * time.Second
 	// thinkingTail is how many characters of reasoning are shown. A turn's
 	// reasoning runs to thousands; the end is the part that is current.
@@ -52,10 +55,10 @@ type thinkingDisplay struct {
 	userID  int64
 	private bool
 
-	// mu guards reasoning and source, which the model's stream reader writes.
+	// mu guards reasoning and step, which the model's stream reader writes.
 	mu        sync.Mutex
 	reasoning string
-	source    string
+	step      string // the last search or page read
 
 	// The remaining fields are used only by the run goroutine.
 	shown       string
@@ -70,22 +73,34 @@ func (d *thinkingDisplay) Update(ev openrouter.StreamEvent) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if ev.SourceURL != "" {
-		d.source = ev.SourceURL
+	if ev.SearchQuery != "" {
+		d.step = "Searched “" + ev.SearchQuery + "”"
+	}
+
+	if u, err := url.Parse(ev.PageURL); err == nil && u.Hostname() != "" {
+		d.step = "Read " + strings.TrimPrefix(u.Hostname(), "www.")
 	}
 
 	// Keep a bounded tail. Cutting mid-rune is harmless: the cut is further
-	// back than text ever reaches.
+	// back than the display ever reaches.
 	d.reasoning += ev.Reasoning
 	if keep := 8 * thinkingTail; len(d.reasoning) > 2*keep {
 		d.reasoning = d.reasoning[len(d.reasoning)-keep:]
 	}
 }
 
-// run refreshes the display until ctx ends, then removes it.
+// run shows the display at once, so the wait for the first thought is not
+// silent, then refreshes it until ctx ends and removes it.
 func (d *thinkingDisplay) run(ctx context.Context) {
-	ticker := time.NewTicker(thinkingRefresh)
+	interval := thinkingGroupRefresh
+	if d.private {
+		interval = thinkingDraftRefresh
+	}
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
+	d.refresh(time.Now())
 
 	for ctx.Err() == nil {
 		select {
@@ -99,37 +114,34 @@ func (d *thinkingDisplay) run(ctx context.Context) {
 }
 
 func (d *thinkingDisplay) refresh(now time.Time) {
-	text := d.text()
-	if d.failed || text == "" {
-		return
-	}
-
+	content := d.html()
 	lapsing := d.private && now.Sub(d.shownAt) >= thinkingKeepAlive
-	if text == d.shown && !lapsing {
+
+	if d.failed || (content == d.shown && !lapsing) {
 		return
 	}
 
-	if err := d.show(text); err != nil {
+	if err := d.show(content); err != nil {
 		slog.Warn("thinking display off for this turn", "err", err.Error())
 		d.failed = true
 
 		return
 	}
 
-	d.shown = text
+	d.shown = content
 	d.shownAt = now
 }
 
-func (d *thinkingDisplay) show(text string) error {
+func (d *thinkingDisplay) show(content string) error {
 	if d.private {
-		return d.send.SendDraft(d.chatID, thinkingDraftID, text)
+		return d.send.SendThinkingDraft(d.chatID, thinkingDraftID, content)
 	}
 
 	if d.ephemeralID != 0 {
-		return d.send.EditEphemeral(d.chatID, d.userID, d.ephemeralID, text)
+		return d.send.EditEphemeral(d.chatID, d.userID, d.ephemeralID, content)
 	}
 
-	id, err := d.send.SendEphemeral(d.chatID, d.userID, text)
+	id, err := d.send.SendEphemeral(d.chatID, d.userID, content)
 	d.ephemeralID = id
 
 	return err
@@ -147,23 +159,46 @@ func (d *thinkingDisplay) remove() {
 	}
 }
 
-// text is what the display should show now: the end of the reasoning, and the
-// page most recently returned by a web search.
-func (d *thinkingDisplay) text() string {
+// html is what the display should show now: a "Thinking…" label, the last
+// search or page read, and the end of the reasoning in a quote. The label and
+// quote are what tell it apart from a reply.
+func (d *thinkingDisplay) html() string {
 	d.mu.Lock()
-	reasoning, source := d.reasoning, d.source
+	reasoning, step := d.reasoning, d.step
 	d.mu.Unlock()
 
-	text := strings.Join(strings.Fields(reasoning), " ")
-	if runes := []rune(text); len(runes) > thinkingTail {
-		text = "…" + string(runes[len(runes)-thinkingTail:])
+	label := "Thinking…"
+	if step != "" {
+		label = html.EscapeString(step) + "…"
 	}
 
-	if u, err := url.Parse(source); err == nil && u.Hostname() != "" {
-		text = strings.TrimSpace(text + "\nReading " + strings.TrimPrefix(u.Hostname(), "www."))
+	// Only a draft may use Telegram's own thinking block.
+	content := "<i>" + label + "</i>"
+	if d.private {
+		content = "<tg-thinking>" + label + "</tg-thinking>"
 	}
 
-	return text
+	if notes := tailWords(reasoning, thinkingTail); notes != "" {
+		content += "<blockquote>" + html.EscapeString(notes) + "</blockquote>"
+	}
+
+	return content
+}
+
+// tailWords returns the end of text on one line, at most limit characters long
+// and starting at a whole word.
+func tailWords(text string, limit int) string {
+	words := strings.Fields(text)
+	size := 0
+
+	for i := len(words) - 1; i >= 0; i-- {
+		size += utf8.RuneCountInString(words[i]) + 1
+		if size > limit {
+			return "…" + strings.Join(words[i+1:], " ")
+		}
+	}
+
+	return strings.Join(words, " ")
 }
 
 // showThinking lets the person who sent msg watch this turn's reasoning, unless

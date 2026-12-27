@@ -29,17 +29,17 @@ func newMockThinkingSender(t *testing.T) *mockThinkingSender {
 	return m
 }
 
-func (m *mockThinkingSender) SendDraft(chatID int64, draftID int, text string) error {
-	return m.Called(chatID, draftID, text).Error(0)
+func (m *mockThinkingSender) SendThinkingDraft(chatID int64, draftID int, html string) error {
+	return m.Called(chatID, draftID, html).Error(0)
 }
 
-func (m *mockThinkingSender) SendEphemeral(chatID, userID int64, text string) (int, error) {
-	args := m.Called(chatID, userID, text)
+func (m *mockThinkingSender) SendEphemeral(chatID, userID int64, html string) (int, error) {
+	args := m.Called(chatID, userID, html)
 	return args.Int(0), args.Error(1)
 }
 
-func (m *mockThinkingSender) EditEphemeral(chatID, userID int64, ephemeralID int, text string) error {
-	return m.Called(chatID, userID, ephemeralID, text).Error(0)
+func (m *mockThinkingSender) EditEphemeral(chatID, userID int64, ephemeralID int, html string) error {
+	return m.Called(chatID, userID, ephemeralID, html).Error(0)
 }
 
 func (m *mockThinkingSender) DeleteEphemeral(chatID, userID int64, ephemeralID int) error {
@@ -57,18 +57,21 @@ type thinkingBot struct {
 func TestThinkingDisplay(t *testing.T) {
 	now := time.Date(2026, time.December, 26, 21, 0, 0, 0, time.UTC)
 
-	t.Run("private chat shows a draft and keeps it from lapsing", func(t *testing.T) {
+	t.Run("private chat shows a thinking draft at once and keeps it from lapsing", func(t *testing.T) {
 		send := newMockThinkingSender(t)
 		d := &thinkingDisplay{send: send, chatID: 7, userID: 7, private: true}
 
-		d.refresh(now) // nothing to show yet
+		send.On("SendThinkingDraft", int64(7), thinkingDraftID, "<tg-thinking>Thinking…</tg-thinking>").Return(nil).Once()
+		d.refresh(now) // before the first thought
 
-		d.Update(openrouter.StreamEvent{Reasoning: "Checking the\nlist."})
-		send.On("SendDraft", int64(7), thinkingDraftID, "Checking the list.").Return(nil).Twice()
+		content := "<tg-thinking>Thinking…</tg-thinking><blockquote>Is 3 &lt; 4? Checking the list.</blockquote>"
+		send.On("SendThinkingDraft", int64(7), thinkingDraftID, content).Return(nil).Twice()
+		d.Update(openrouter.StreamEvent{Reasoning: "Is 3 < 4? Checking the\nlist."})
 
-		d.refresh(now)
-		d.refresh(now.Add(thinkingRefresh))   // unchanged, so nothing is sent
-		d.refresh(now.Add(thinkingKeepAlive)) // unchanged, but the preview is about to lapse
+		later := now.Add(thinkingDraftRefresh)
+		d.refresh(later)
+		d.refresh(later.Add(thinkingDraftRefresh)) // unchanged, so nothing is sent
+		d.refresh(later.Add(thinkingKeepAlive))    // unchanged, but the preview is about to lapse
 
 		d.remove() // a draft disappears on its own
 	})
@@ -77,54 +80,56 @@ func TestThinkingDisplay(t *testing.T) {
 		send := newMockThinkingSender(t)
 		d := &thinkingDisplay{send: send, chatID: -100, userID: 7}
 
-		send.On("SendEphemeral", int64(-100), int64(7), "Looking it up.").Return(42, nil).Once()
-		d.Update(openrouter.StreamEvent{Reasoning: "Looking it up."})
+		send.On("SendEphemeral", int64(-100), int64(7), "<i>Thinking…</i>").Return(42, nil).Once()
 		d.refresh(now)
 
-		send.On("EditEphemeral", int64(-100), int64(7), 42, "Looking it up. Found it.\nReading example.com").Return(nil).Once()
-		d.Update(openrouter.StreamEvent{SourceURL: "https://www.example.com/fares?from=a"})
-		d.Update(openrouter.StreamEvent{Reasoning: " Found it."})
-		d.refresh(now.Add(thinkingRefresh))
-		d.refresh(now.Add(thinkingKeepAlive)) // a group message does not lapse
+		send.On("EditEphemeral", int64(-100), int64(7), 42, "<i>Searched “a &amp; b”…</i><blockquote>Found it.</blockquote>").Return(nil).Once()
+		d.Update(openrouter.StreamEvent{SearchQuery: "a & b"})
+		d.Update(openrouter.StreamEvent{Reasoning: "Found it."})
+		d.refresh(now.Add(thinkingGroupRefresh))
+
+		send.On("EditEphemeral", int64(-100), int64(7), 42, "<i>Read example.com…</i><blockquote>Found it.</blockquote>").Return(nil).Once()
+		d.Update(openrouter.StreamEvent{PageURL: "https://www.example.com/fares?from=a"})
+		d.refresh(now.Add(2 * thinkingGroupRefresh))
+		d.refresh(now.Add(time.Minute)) // a group message does not lapse
 
 		send.On("DeleteEphemeral", int64(-100), int64(7), 42).Return(nil).Once()
 		d.remove()
 	})
 
-	t.Run("shows only the end of long reasoning", func(t *testing.T) {
-		send := newMockThinkingSender(t)
-		d := &thinkingDisplay{send: send, chatID: 7, userID: 7, private: true}
-
-		for range 100 {
-			d.Update(openrouter.StreamEvent{Reasoning: strings.Repeat("é", 100) + " "})
+	t.Run("shows only the end of long reasoning, from a whole word", func(t *testing.T) {
+		d := &thinkingDisplay{private: true}
+		for range 1000 {
+			d.Update(openrouter.StreamEvent{Reasoning: "réfléchir "})
 		}
 		d.Update(openrouter.StreamEvent{Reasoning: "the end"})
 
-		text := d.text()
-		assert.True(t, strings.HasPrefix(text, "…"))
-		assert.True(t, strings.HasSuffix(text, "the end"))
-		assert.Equal(t, thinkingTail+1, utf8.RuneCountInString(text))
-		assert.True(t, utf8.ValidString(text))
-		assert.Less(t, len(d.reasoning), 100*200, "the stored reasoning must stay bounded")
+		notes := tailWords(d.reasoning, thinkingTail)
+		assert.True(t, strings.HasPrefix(notes, "…réfléchir "))
+		assert.True(t, strings.HasSuffix(notes, " the end"))
+		assert.LessOrEqual(t, utf8.RuneCountInString(notes), thinkingTail)
+		assert.Contains(t, d.html(), "<blockquote>"+notes+"</blockquote>")
+		assert.Less(t, len(d.reasoning), 1000*len("réfléchir "), "the stored reasoning must stay bounded")
 	})
 
 	t.Run("a Telegram error turns it off for the rest of the turn", func(t *testing.T) {
 		send := newMockThinkingSender(t)
 		d := &thinkingDisplay{send: send, chatID: -100, userID: 7}
 
-		send.On("SendEphemeral", int64(-100), int64(7), "One.").Return(0, errors.New("not supported")).Once()
-		d.Update(openrouter.StreamEvent{Reasoning: "One."})
+		send.On("SendEphemeral", int64(-100), int64(7), mock.Anything).Return(0, errors.New("not an admin")).Once()
 		d.refresh(now)
 
-		d.Update(openrouter.StreamEvent{Reasoning: " Two."})
-		d.refresh(now.Add(thinkingRefresh))
+		d.Update(openrouter.StreamEvent{Reasoning: "One."})
+		d.refresh(now.Add(thinkingGroupRefresh))
 		d.remove()
 	})
 }
 
 func TestThinkingSwitch(t *testing.T) {
 	a, bot, layout := testApp(t, newMockLLM(t), 0)
-	a.bot = &thinkingBot{mockBot: bot, mockThinkingSender: newMockThinkingSender(t)}
+	send := newMockThinkingSender(t)
+	send.On("SendThinkingDraft", int64(7), thinkingDraftID, mock.Anything).Return(nil).Maybe()
+	a.bot = &thinkingBot{mockBot: bot, mockThinkingSender: send}
 	msg := &telegram.Message{Chat: telegram.Chat{ID: 7, Type: "private"}, From: &telegram.User{ID: 7}}
 
 	watching := func() bool {

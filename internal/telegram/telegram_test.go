@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Preetam/chandra/internal/telegram"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,6 +61,62 @@ func TestSendMessageFallsBackToPlainAndDropsDeletedReply(t *testing.T) {
 	require.NoError(t, bot.SendReply(1, "Hello *world*", 10))
 	require.Equal(t, []string{"HTML", "<nil>", "HTML", "<nil>"}, modes)
 	require.Equal(t, []bool{true, true, false, false}, replied)
+}
+
+func TestDraftAndEphemeralMessages(t *testing.T) {
+	type call struct {
+		method string
+		body   map[string]any
+	}
+
+	var calls []call
+	result := `{"message_id":0,"ephemeral_message_id":42}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		calls = append(calls, call{method: path.Base(r.URL.Path), body: body})
+
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":%s}`, result)
+	}))
+	t.Cleanup(srv.Close)
+
+	bot := &telegram.Bot{Token: "tok", BaseURL: srv.URL}
+
+	t.Run("a draft goes to the private chat under its draft id", func(t *testing.T) {
+		calls = nil
+		require.NoError(t, bot.SendDraft(7, 1, "Thinking it over."))
+
+		require.Len(t, calls, 1)
+		assert.Equal(t, "sendMessageDraft", calls[0].method)
+		assert.Equal(t, map[string]any{"chat_id": 7.0, "draft_id": 1.0, "text": "Thinking it over."}, calls[0].body)
+	})
+
+	t.Run("an ephemeral message is addressed to one user and can be edited and deleted", func(t *testing.T) {
+		calls = nil
+		id, err := bot.SendEphemeral(-100, 7, "Looking it up.")
+		require.NoError(t, err)
+		require.Equal(t, 42, id)
+		require.NoError(t, bot.EditEphemeral(-100, 7, id, "Found it."))
+		require.NoError(t, bot.DeleteEphemeral(-100, 7, id))
+
+		require.Len(t, calls, 3)
+		assert.Equal(t, "sendMessage", calls[0].method)
+		assert.Equal(t, map[string]any{
+			"chat_id": -100.0, "text": "Looking it up.",
+			"ephemeral_message_parameters": map[string]any{"receiver_user_id": 7.0},
+		}, calls[0].body)
+		assert.Equal(t, "editEphemeralMessageText", calls[1].method)
+		assert.Equal(t, map[string]any{"chat_id": -100.0, "receiver_user_id": 7.0, "ephemeral_message_id": 42.0, "text": "Found it."}, calls[1].body)
+		assert.Equal(t, "deleteEphemeralMessage", calls[2].method)
+		assert.Equal(t, map[string]any{"chat_id": -100.0, "receiver_user_id": 7.0, "ephemeral_message_id": 42.0}, calls[2].body)
+	})
+
+	// Without the id the message could never be edited or removed.
+	t.Run("an ephemeral message that comes back without an id is an error", func(t *testing.T) {
+		result = `{"message_id":5}`
+		_, err := bot.SendEphemeral(-100, 7, "Looking it up.")
+		assert.Error(t, err)
+	})
 }
 
 func TestDownloadFileRedactsTokenAndEnforcesLimit(t *testing.T) {

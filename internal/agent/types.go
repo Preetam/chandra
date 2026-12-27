@@ -80,6 +80,13 @@ type Completer interface {
 	ChatCompletion(ctx context.Context, req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error)
 }
 
+// StreamingCompleter is a Completer that can also report a completion's
+// reasoning and sources while it is being generated.
+type StreamingCompleter interface {
+	ChatCompletionStream(ctx context.Context, req *openrouter.ChatCompletionRequest,
+		onEvent func(openrouter.StreamEvent)) (*openrouter.ChatCompletionResponse, error)
+}
+
 // OutboundFile is a workspace file queued by a tool to deliver with the reply.
 type OutboundFile struct {
 	Path string
@@ -101,6 +108,9 @@ type State struct {
 	Threads         map[string]Thread `json:"threads"`
 	LastHeartbeatAt int64             `json:"last_heartbeat_at,omitempty"`
 	LastTidyAt      int64             `json:"last_tidy_at,omitempty"`
+	// ThinkingOff holds the Telegram user IDs who turned off the live view of
+	// the model's reasoning. Everyone else sees it.
+	ThinkingOff map[int64]bool `json:"thinking_off,omitempty"`
 }
 
 // Thread returns the chat thread for key, initializing the map/entry if needed.

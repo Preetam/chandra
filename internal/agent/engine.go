@@ -35,6 +35,9 @@ type Engine struct {
 	// ReadOnlyTools rejects write_file and edit_file at execution time while
 	// keeping the request's tool definitions identical for prefix caching.
 	ReadOnlyTools bool
+	// Progress, when set, receives the model's reasoning and sources as they
+	// are generated. It only observes: the turn's result is the same without it.
+	Progress func(openrouter.StreamEvent)
 }
 
 // RunTurn executes model completions and local tool calls until the model
@@ -58,7 +61,7 @@ func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope
 			return outcome, err
 		}
 		req := e.buildRequest(sysPrompt, memory, notes, thread.Msgs, turnMsgs, tools)
-		resp, err := e.Client.ChatCompletion(ctx, req)
+		resp, err := e.complete(ctx, req)
 		if err != nil {
 			outcome.Persisted = turnMsgs
 			return outcome, err
@@ -78,6 +81,22 @@ func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope
 	}
 	outcome.Persisted = turnMsgs
 	return outcome, fmt.Errorf("tool loop exceeded %d rounds", maxRounds)
+}
+
+// complete runs one model call. With Progress set it streams, so the caller
+// can watch; a failed stream is retried as an ordinary call, which keeps the
+// rate-limit retries and means watching can never cost the turn its answer.
+func (e *Engine) complete(ctx context.Context, req *openrouter.ChatCompletionRequest) (*openrouter.ChatCompletionResponse, error) {
+	if streamer, ok := e.Client.(StreamingCompleter); ok && e.Progress != nil {
+		resp, err := streamer.ChatCompletionStream(ctx, req, e.Progress)
+		if err == nil || ctx.Err() != nil {
+			return resp, err
+		}
+
+		slog.Warn("stream failed; retrying without streaming", "err", err.Error())
+	}
+
+	return e.Client.ChatCompletion(ctx, req)
 }
 
 func (e *Engine) workspaceNotes() []string {

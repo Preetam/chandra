@@ -115,6 +115,50 @@ func (b *Bot) SendDocument(chatID int64, path string) error {
 	return b.sendMultipart("sendDocument", "document", chatID, path)
 }
 
+// SendDraft shows or updates a draft in a private chat: a preview that
+// disappears on its own after about 30 seconds or when the bot sends a message.
+func (b *Bot) SendDraft(chatID int64, draftID int, text string) error {
+	return b.postJSON("sendMessageDraft", map[string]any{"chat_id": chatID, "draft_id": draftID, "text": text})
+}
+
+// SendEphemeral sends a group message that only userID and the bot can see,
+// and returns the id needed to edit or delete it.
+func (b *Bot) SendEphemeral(chatID, userID int64, text string) (int, error) {
+	var msg struct {
+		EphemeralMessageID int `json:"ephemeral_message_id"`
+	}
+
+	err := b.call("sendMessage", map[string]any{
+		"chat_id":                      chatID,
+		"text":                         text,
+		"ephemeral_message_parameters": map[string]any{"receiver_user_id": userID},
+	}, &msg)
+	if err != nil {
+		return 0, err
+	}
+
+	// Without the id the message could never be edited or removed.
+	if msg.EphemeralMessageID == 0 {
+		return 0, errors.New("sendMessage: no ephemeral_message_id in the result")
+	}
+
+	return msg.EphemeralMessageID, nil
+}
+
+// EditEphemeral replaces the text of an ephemeral message.
+func (b *Bot) EditEphemeral(chatID, userID int64, ephemeralID int, text string) error {
+	return b.postJSON("editEphemeralMessageText", map[string]any{
+		"chat_id": chatID, "receiver_user_id": userID, "ephemeral_message_id": ephemeralID, "text": text,
+	})
+}
+
+// DeleteEphemeral removes an ephemeral message.
+func (b *Bot) DeleteEphemeral(chatID, userID int64, ephemeralID int) error {
+	return b.postJSON("deleteEphemeralMessage", map[string]any{
+		"chat_id": chatID, "receiver_user_id": userID, "ephemeral_message_id": ephemeralID,
+	})
+}
+
 // SendChatAction sends a chat action such as "typing".
 func (b *Bot) SendChatAction(chatID int64, action string) error {
 	return b.postJSON("sendChatAction", map[string]any{"chat_id": chatID, "action": action})
@@ -267,6 +311,11 @@ func addReplyParams(body map[string]any, replyTo int) {
 }
 
 func (b *Bot) postJSON(method string, body map[string]any) error {
+	return b.call(method, body, nil)
+}
+
+// call posts body to a Bot API method and decodes its "result" into result when non-nil.
+func (b *Bot) call(method string, body map[string]any, result any) error {
 	j, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -282,7 +331,7 @@ func (b *Bot) postJSON(method string, body map[string]any) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	return b.checkAPIResponse(method, resp)
+	return b.decodeAPIResponse(method, resp, result)
 }
 
 func (b *Bot) sendMultipart(method, field string, chatID int64, path string) error {
@@ -330,14 +379,30 @@ func encodeMultipartFile(field string, chatID int64, path string) (*bytes.Buffer
 }
 
 func (b *Bot) checkAPIResponse(method string, resp *http.Response) error {
+	return b.decodeAPIResponse(method, resp, nil)
+}
+
+func (b *Bot) decodeAPIResponse(method string, resp *http.Response, result any) error {
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return b.redactErr(method, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(raw)))
 	}
-	var tr boolResponse
+	var tr struct {
+		boolResponse
+		Result json.RawMessage `json:"result"`
+	}
 	if err := json.Unmarshal(raw, &tr); err == nil && !tr.OK {
 		return fmt.Errorf("%s: %s", method, tr.Description)
 	}
+
+	if result == nil {
+		return nil
+	}
+
+	if err := json.Unmarshal(tr.Result, result); err != nil {
+		return fmt.Errorf("%s: decode result: %w", method, err)
+	}
+
 	return nil
 }
 

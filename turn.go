@@ -94,7 +94,11 @@ func (a *app) executeAndDeliverUserTurn(ctx context.Context, chatKey string, gen
 	}
 	engine := *a.engine
 	engine.BatchSize = batchSize
+
+	stopThinking := a.showThinking(turnCtx, msg, &engine)
 	outcome, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory())
+	stopThinking()
+
 	if err != nil || ctx.Err() != nil {
 		outcome.Pending = nil
 	}

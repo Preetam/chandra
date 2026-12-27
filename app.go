@@ -28,7 +28,8 @@ const helpText = `Send a message, a photo, or a voice note. I can answer, use to
 /reset clears this conversation
 /confirm runs an action that asked for confirmation
 /heartbeat runs a heartbeat check on demand
-/memory runs a deep memory update now`
+/memory runs a deep memory update now
+/thinking turns the live view of my thinking off or on (only you see it)`
 
 type chatRun struct {
 	cancel      context.CancelFunc
@@ -323,6 +324,8 @@ func (a *app) handleImmediateCommandLocked(chatKey string, msg *telegram.Message
 			return true, "Updating memory."
 		}
 		return true, "Memory update is already running."
+	case "thinking":
+		return true, a.toggleThinkingLocked(msg.From.ID)
 	default:
 		return false, ""
 	}

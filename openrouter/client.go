@@ -94,25 +94,7 @@ func sleepBackoff(ctx context.Context, attempt int) error {
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, payload any) (int, []byte, error) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return 0, nil, fmt.Errorf("openrouter: encode request: %w", err)
-	}
-	base := c.BaseURL
-	if base == "" {
-		base = DefaultBaseURL
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(base, "/")+path, bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, err
-	}
-	c.setHeaders(httpReq)
-
-	client := c.HTTPClient
-	if client == nil {
-		client = defaultHTTPClient
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := c.post(ctx, path, payload)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -120,6 +102,29 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any) (int, [
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	return resp.StatusCode, raw, err
+}
+
+// post sends payload as JSON and returns the open response; the caller closes it.
+func (c *Client) post(ctx context.Context, path string, payload any) (*http.Response, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("openrouter: encode request: %w", err)
+	}
+	base := c.BaseURL
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(base, "/")+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	c.setHeaders(httpReq)
+
+	client := c.HTTPClient
+	if client == nil {
+		client = defaultHTTPClient
+	}
+	return client.Do(httpReq)
 }
 
 func (c *Client) setHeaders(req *http.Request) {

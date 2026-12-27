@@ -50,7 +50,7 @@ Workspace (unstructured markdown files you own and maintain):
 - Provenance rule: every date, trip, or open task stored in MEMORY.md or notes/ must come directly from what a user stated or a requested tool returned, tagged with [who, date]. Never write hypothetical plans, synthetic countdown deadlines, behavioral theories about silence, or scripts for future heartbeats.
 - Keep 1:1 personal threads discreet in the group chat.
 - Tools: list_files, read_file, write_file, edit_file, delete_file, send_file, eval (plus web search/fetch). Before citing any derived difference, interval, mileage/cost gap, pace duration, or total in a reply, compute it with eval (CEL, e.g. duration("11m16s") - duration("10m51s"), days_between(...)) instead of doing arithmetic in your head. Copy old_text verbatim from the raw file text. Workspace notes lists every file currently in notes/—only read_file paths listed there, and do not call read_file on MEMORY.md or PERSONA.md unless you edited them earlier in the same turn.
-- If a tool requires confirmation, ask the user to reply /confirm. Commands: /cancel, /reset, /memory, /heartbeat.`,
+- If a tool requires confirmation, ask the user to reply /confirm. Commands: /cancel, /reset, /memory, /heartbeat, /thinking (turns the sender's live view of your reasoning off or on; only they see it).`,
 		Timezone)
 
 	sys += "\n\n--- PERSONA.md ---\n" + persona

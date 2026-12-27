@@ -97,7 +97,9 @@ In practice, this keeps ~80–85% of prompt tokens cached overall (90–99% on a
 
 Local tools (`internal/agent/tools.go`): `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file` (scoped to `notes/`, archived to `backups/deleted/`), `send_file`, and `eval` (CEL math/date/duration evaluator with `now`, `days()`, `days_between()`, `avg()`). OpenRouter server tools (`web_search`, `web_fetch`) are also enabled with per-turn budgets. Any tool with `Confirm: true` waits for `/confirm`.
 
-Commands: `/cancel` (stop current turn or clear buffered message), `/reset` (clear transcript), `/confirm` (run pending tool), `/heartbeat` (run check-in now), `/memory` (run consolidation now).
+Commands: `/cancel` (stop current turn or clear buffered message), `/reset` (clear transcript), `/confirm` (run pending tool), `/heartbeat` (run check-in now), `/memory` (run consolidation now), `/thinking` (turn the live view of the model's reasoning off or on for the sender).
+
+**Live thinking**: during a chat turn the model call is streamed, and the end of its reasoning plus the page a web search just returned are shown to the person who asked and nobody else: a draft in a private chat, an ephemeral message in a group, removed when the reply is sent. Reasoning is unfiltered and draws on notes other members may not have seen, which is why a group never shows it to everyone. It is on until someone sends `/thinking`. The display only observes: a failed stream is retried as an ordinary call, and a Telegram error turns the display off for that turn. Check-ins and maintenance passes are not streamed.
 
 ## Setup
 

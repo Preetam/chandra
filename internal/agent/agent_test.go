@@ -17,6 +17,7 @@ import (
 	"github.com/Preetam/chandra/internal/agent"
 	"github.com/Preetam/chandra/internal/workspace"
 	"github.com/Preetam/chandra/openrouter"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -96,6 +97,23 @@ func (m *mockWorkspace) DataURL(rel string) (workspace.MediaURL, bool) {
 func (m *mockWorkspace) StatSize(rel string) (int64, bool) {
 	a := m.Called(rel)
 	return a.Get(0).(int64), a.Bool(1)
+}
+
+// mockStreamer is a completer that can also stream, like the real client.
+type mockStreamer struct {
+	*mockCompleter
+}
+
+func (m *mockStreamer) ChatCompletionStream(ctx context.Context, req *openrouter.ChatCompletionRequest,
+	onEvent func(openrouter.StreamEvent)) (*openrouter.ChatCompletionResponse, error) {
+	args := m.Called(ctx, req, onEvent)
+
+	var resp *openrouter.ChatCompletionResponse
+	if v := args.Get(0); v != nil {
+		resp = v.(*openrouter.ChatCompletionResponse)
+	}
+
+	return resp, args.Error(1)
 }
 
 func textResp(text string) *openrouter.ChatCompletionResponse {
@@ -212,6 +230,52 @@ func TestEngineRunTurnWithMockWorkspaceAndConfirmation(t *testing.T) {
 	require.Equal(t, "Reply /confirm.", out.Reply)
 	require.Equal(t, agent.EffortMax, llm.request(0).Reasoning.Effort)
 	require.Contains(t, llm.request(0).Messages[1].Content, "Workspace notes: notes/groceries.md")
+}
+
+func TestEngineProgress(t *testing.T) {
+	run := func(t *testing.T, llm *mockStreamer, progress func(openrouter.StreamEvent)) string {
+		t.Helper()
+
+		ws := &mockWorkspace{}
+		ws.Test(t)
+		ws.On("Notes").Return([]string{}).Once()
+		ws.On("DataURL", mock.Anything).Return(workspace.MediaURL{}, false).Maybe()
+
+		engine := &agent.Engine{Client: llm, Model: "m", Registry: &agent.Registry{}, Workspace: ws, Progress: progress}
+		out, err := engine.RunTurn(t.Context(), agent.Thread{Msgs: []agent.Message{{Role: "user", Content: "hi"}}}, agent.InboundEnvelope{}, "", "")
+		require.NoError(t, err)
+
+		return out.Reply
+	}
+
+	t.Run("streams and reports events when someone is watching", func(t *testing.T) {
+		llm := &mockStreamer{mockCompleter: newMockCompleter(t)}
+		llm.On("ChatCompletionStream", mock.Anything, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) {
+				args.Get(2).(func(openrouter.StreamEvent))(openrouter.StreamEvent{Reasoning: "Thinking."})
+			}).Return(textResp("Done."), nil).Once()
+
+		var events []openrouter.StreamEvent
+		reply := run(t, llm, func(ev openrouter.StreamEvent) { events = append(events, ev) })
+
+		assert.Equal(t, "Done.", reply)
+		assert.Equal(t, []openrouter.StreamEvent{{Reasoning: "Thinking."}}, events)
+	})
+
+	t.Run("retries as an ordinary call when the stream fails", func(t *testing.T) {
+		llm := &mockStreamer{mockCompleter: newMockCompleter(t)}
+		llm.On("ChatCompletionStream", mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("stream broke")).Once()
+		llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("Done."), nil).Once()
+
+		assert.Equal(t, "Done.", run(t, llm, func(openrouter.StreamEvent) {}))
+	})
+
+	t.Run("does not stream when nobody is watching", func(t *testing.T) {
+		llm := &mockStreamer{mockCompleter: newMockCompleter(t)}
+		llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("Done."), nil).Once()
+
+		assert.Equal(t, "Done.", run(t, llm, nil))
+	})
 }
 
 func TestWorkspaceToolStrippingDropsIntermediateProse(t *testing.T) {

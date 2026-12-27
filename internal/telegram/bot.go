@@ -115,22 +115,27 @@ func (b *Bot) SendDocument(chatID int64, path string) error {
 	return b.sendMultipart("sendDocument", "document", chatID, path)
 }
 
-// SendDraft shows or updates a draft in a private chat: a preview that
+// SendThinkingDraft shows or updates a draft in a private chat: a preview that
 // disappears on its own after about 30 seconds or when the bot sends a message.
-func (b *Bot) SendDraft(chatID int64, draftID int, text string) error {
-	return b.postJSON("sendMessageDraft", map[string]any{"chat_id": chatID, "draft_id": draftID, "text": text})
+// html is rich-message HTML, the only kind that may use <tg-thinking>.
+func (b *Bot) SendThinkingDraft(chatID int64, draftID int, html string) error {
+	return b.postJSON("sendRichMessageDraft", map[string]any{
+		"chat_id": chatID, "draft_id": draftID, "rich_message": map[string]any{"html": html},
+	})
 }
 
-// SendEphemeral sends a group message that only userID and the bot can see,
-// and returns the id needed to edit or delete it.
-func (b *Bot) SendEphemeral(chatID, userID int64, text string) (int, error) {
+// SendEphemeral sends an HTML group message that only userID and the bot can
+// see, and returns the id needed to edit or delete it. Telegram allows this only
+// where the bot is a group administrator.
+func (b *Bot) SendEphemeral(chatID, userID int64, html string) (int, error) {
 	var msg struct {
 		EphemeralMessageID int `json:"ephemeral_message_id"`
 	}
 
 	err := b.call("sendMessage", map[string]any{
 		"chat_id":                      chatID,
-		"text":                         text,
+		"text":                         html,
+		"parse_mode":                   "HTML",
 		"ephemeral_message_parameters": map[string]any{"receiver_user_id": userID},
 	}, &msg)
 	if err != nil {
@@ -145,10 +150,11 @@ func (b *Bot) SendEphemeral(chatID, userID int64, text string) (int, error) {
 	return msg.EphemeralMessageID, nil
 }
 
-// EditEphemeral replaces the text of an ephemeral message.
-func (b *Bot) EditEphemeral(chatID, userID int64, ephemeralID int, text string) error {
+// EditEphemeral replaces the HTML text of an ephemeral message.
+func (b *Bot) EditEphemeral(chatID, userID int64, ephemeralID int, html string) error {
 	return b.postJSON("editEphemeralMessageText", map[string]any{
-		"chat_id": chatID, "receiver_user_id": userID, "ephemeral_message_id": ephemeralID, "text": text,
+		"chat_id": chatID, "receiver_user_id": userID, "ephemeral_message_id": ephemeralID,
+		"text": html, "parse_mode": "HTML",
 	})
 }
 

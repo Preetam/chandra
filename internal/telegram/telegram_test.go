@@ -82,13 +82,16 @@ func TestDraftAndEphemeralMessages(t *testing.T) {
 
 	bot := &telegram.Bot{Token: "tok", BaseURL: srv.URL}
 
-	t.Run("a draft goes to the private chat under its draft id", func(t *testing.T) {
+	t.Run("a thinking draft is a rich message under its draft id", func(t *testing.T) {
 		calls = nil
-		require.NoError(t, bot.SendDraft(7, 1, "Thinking it over."))
+		require.NoError(t, bot.SendThinkingDraft(7, 1, "<tg-thinking>Thinking…</tg-thinking>"))
 
 		require.Len(t, calls, 1)
-		assert.Equal(t, "sendMessageDraft", calls[0].method)
-		assert.Equal(t, map[string]any{"chat_id": 7.0, "draft_id": 1.0, "text": "Thinking it over."}, calls[0].body)
+		assert.Equal(t, "sendRichMessageDraft", calls[0].method)
+		assert.Equal(t, map[string]any{
+			"chat_id": 7.0, "draft_id": 1.0,
+			"rich_message": map[string]any{"html": "<tg-thinking>Thinking…</tg-thinking>"},
+		}, calls[0].body)
 	})
 
 	t.Run("an ephemeral message is addressed to one user and can be edited and deleted", func(t *testing.T) {
@@ -102,11 +105,11 @@ func TestDraftAndEphemeralMessages(t *testing.T) {
 		require.Len(t, calls, 3)
 		assert.Equal(t, "sendMessage", calls[0].method)
 		assert.Equal(t, map[string]any{
-			"chat_id": -100.0, "text": "Looking it up.",
+			"chat_id": -100.0, "text": "Looking it up.", "parse_mode": "HTML",
 			"ephemeral_message_parameters": map[string]any{"receiver_user_id": 7.0},
 		}, calls[0].body)
 		assert.Equal(t, "editEphemeralMessageText", calls[1].method)
-		assert.Equal(t, map[string]any{"chat_id": -100.0, "receiver_user_id": 7.0, "ephemeral_message_id": 42.0, "text": "Found it."}, calls[1].body)
+		assert.Equal(t, map[string]any{"chat_id": -100.0, "receiver_user_id": 7.0, "ephemeral_message_id": 42.0, "text": "Found it.", "parse_mode": "HTML"}, calls[1].body)
 		assert.Equal(t, "deleteEphemeralMessage", calls[2].method)
 		assert.Equal(t, map[string]any{"chat_id": -100.0, "receiver_user_id": 7.0, "ephemeral_message_id": 42.0}, calls[2].body)
 	})

@@ -226,6 +226,8 @@ func TestWorkspaceToolStrippingDropsIntermediateProse(t *testing.T) {
 	llm := newMockCompleter(t)
 	r0 := toolResp("c1", "edit_file", `{"path":"MEMORY.md","old_text":"Open: payroll\n","new_text":"Payroll: done\n"}`)
 	r0.Choices[0].Message.Content = "Draft intermediate prose."
+	r0.Choices[0].Message.Reasoning = "private thinking"
+	r0.Choices[0].Message.ReasoningDetails = []byte(`[{"type":"reasoning.text","text":"private thinking"}]`)
 	llm.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("Payroll marked done."), nil).Once()
 	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(r0, nil).Once()
 
@@ -242,6 +244,13 @@ func TestWorkspaceToolStrippingDropsIntermediateProse(t *testing.T) {
 	require.Equal(t, agent.ToolEditFile, out.Persisted[0].ToolCalls[0].Function.Name)
 	require.Equal(t, agent.RoleTool, out.Persisted[1].Role)
 	require.Equal(t, "Payroll marked done.", out.Persisted[2].Content)
+	// Reasoning goes back to the model between tool rounds of the same turn but
+	// does not outlive it. It is never saved to state.json, so keeping it in
+	// memory would resend every past thought on every later request.
+	require.Len(t, llm.request(1).Messages[3].ToolCalls, 1)
+	require.Equal(t, "private thinking", llm.request(1).Messages[3].Reasoning)
+	require.Empty(t, out.Persisted[0].Reasoning)
+	require.Empty(t, out.Persisted[0].ReasoningDetails)
 }
 
 func TestReadFileAndSendFileReturnExplicitResults(t *testing.T) {

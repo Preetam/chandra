@@ -358,7 +358,10 @@ func mediaRelOf(m Message, allowImages bool) string {
 // text-only read_file dumps) from state.json while keeping edit_file/write_file
 // calls so future turns know an edit actually ran (avoiding paranoid re-reads).
 // Draft assistant prose emitted on intermediate tool-call rounds is cleared so
-// only the final delivered reply's text persists.
+// only the final delivered reply's text persists. Reasoning is cleared too: the
+// model needs it only between tool rounds of the same turn, and it is never
+// written to state.json, so keeping it would make the in-memory transcript
+// larger than the saved one and resend every past thought on every request.
 func FilterPersistedTurnMsgs(msgs []Message) []Message {
 	droppedIDs := strippedToolCallIDs(msgs)
 	out := make([]Message, 0, len(msgs))
@@ -372,6 +375,7 @@ func FilterPersistedTurnMsgs(msgs []Message) []Message {
 				continue
 			}
 			m.Content = ""
+			m.Reasoning, m.ReasoningDetails = "", nil
 			m.ToolCalls = kept
 		}
 		out = append(out, m)

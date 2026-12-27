@@ -64,7 +64,7 @@ func TestThinkingDisplay(t *testing.T) {
 		send.On("SendThinkingDraft", int64(7), thinkingDraftID, "<tg-thinking>Thinking…</tg-thinking>").Return(nil).Once()
 		d.refresh(now) // before the first thought
 
-		content := "<tg-thinking>Thinking…</tg-thinking><blockquote>Is 3 &lt; 4? Checking the list.</blockquote>"
+		content := "<tg-thinking>Thinking…</tg-thinking><blockquote>Is 3 &lt; 4? Checking the<br>list.</blockquote>"
 		send.On("SendThinkingDraft", int64(7), thinkingDraftID, content).Return(nil).Twice()
 		d.Update(openrouter.StreamEvent{Reasoning: "Is 3 < 4? Checking the\nlist."})
 
@@ -83,13 +83,17 @@ func TestThinkingDisplay(t *testing.T) {
 		send.On("SendEphemeral", int64(-100), int64(7), "<i>Thinking…</i>").Return(42, nil).Once()
 		d.refresh(now)
 
-		send.On("EditEphemeral", int64(-100), int64(7), 42, "<i>Searched “a &amp; b”…</i><blockquote>Found it.</blockquote>").Return(nil).Once()
+		first := "<i>Thinking…</i><blockquote>Prices first.<br>→ Searched “a &amp; b”</blockquote>"
+		send.On("EditEphemeral", int64(-100), int64(7), 42, first).Return(nil).Once()
+		d.Update(openrouter.StreamEvent{Reasoning: "Prices first.\n"})
 		d.Update(openrouter.StreamEvent{SearchQuery: "a & b"})
-		d.Update(openrouter.StreamEvent{Reasoning: "Found it."})
 		d.refresh(now.Add(thinkingGroupRefresh))
 
-		send.On("EditEphemeral", int64(-100), int64(7), 42, "<i>Read example.com…</i><blockquote>Found it.</blockquote>").Return(nil).Once()
+		// Later text is added below what is already on screen.
+		second := strings.TrimSuffix(first, "</blockquote>") + "<br>→ Read example.com<br>Found it.</blockquote>"
+		send.On("EditEphemeral", int64(-100), int64(7), 42, second).Return(nil).Once()
 		d.Update(openrouter.StreamEvent{PageURL: "https://www.example.com/fares?from=a"})
+		d.Update(openrouter.StreamEvent{Reasoning: "Found it."})
 		d.refresh(now.Add(2 * thinkingGroupRefresh))
 		d.refresh(now.Add(time.Minute)) // a group message does not lapse
 
@@ -97,19 +101,16 @@ func TestThinkingDisplay(t *testing.T) {
 		d.remove()
 	})
 
-	t.Run("shows only the end of long reasoning, from a whole word", func(t *testing.T) {
+	t.Run("shows all of a long turn, up to Telegram's limit", func(t *testing.T) {
 		d := &thinkingDisplay{private: true}
-		for range 1000 {
-			d.Update(openrouter.StreamEvent{Reasoning: "réfléchir "})
-		}
-		d.Update(openrouter.StreamEvent{Reasoning: "the end"})
+		d.Update(openrouter.StreamEvent{Reasoning: "First thought. "})
+		d.Update(openrouter.StreamEvent{Reasoning: strings.Repeat("é", 20_000)})
+		assert.Contains(t, d.html(), "<blockquote>First thought. é")
 
-		notes := tailWords(d.reasoning, thinkingTail)
-		assert.True(t, strings.HasPrefix(notes, "…réfléchir "))
-		assert.True(t, strings.HasSuffix(notes, " the end"))
-		assert.LessOrEqual(t, utf8.RuneCountInString(notes), thinkingTail)
-		assert.Contains(t, d.html(), "<blockquote>"+notes+"</blockquote>")
-		assert.Less(t, len(d.reasoning), 1000*len("réfléchir "), "the stored reasoning must stay bounded")
+		d.Update(openrouter.StreamEvent{Reasoning: strings.Repeat("é", 20_000) + " the end"})
+		assert.Contains(t, d.html(), "<blockquote>…é")
+		assert.Contains(t, d.html(), "é the end</blockquote>")
+		assert.Less(t, utf8.RuneCountInString(d.html()), 32_768)
 	})
 
 	t.Run("a Telegram error turns it off for the rest of the turn", func(t *testing.T) {

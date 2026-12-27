@@ -124,7 +124,7 @@ func (b *Bot) SendThinkingDraft(chatID int64, draftID int, html string) error {
 	})
 }
 
-// SendEphemeral sends an HTML group message that only userID and the bot can
+// SendEphemeral sends a rich-HTML group message that only userID and the bot can
 // see, and returns the id needed to edit or delete it. Telegram allows this only
 // where the bot is a group administrator.
 func (b *Bot) SendEphemeral(chatID, userID int64, html string) (int, error) {
@@ -132,10 +132,9 @@ func (b *Bot) SendEphemeral(chatID, userID int64, html string) (int, error) {
 		EphemeralMessageID int `json:"ephemeral_message_id"`
 	}
 
-	err := b.call("sendMessage", map[string]any{
+	err := b.call("sendRichMessage", map[string]any{
 		"chat_id":                      chatID,
-		"text":                         html,
-		"parse_mode":                   "HTML",
+		"rich_message":                 map[string]any{"html": html},
 		"ephemeral_message_parameters": map[string]any{"receiver_user_id": userID},
 	}, &msg)
 	if err != nil {
@@ -144,17 +143,17 @@ func (b *Bot) SendEphemeral(chatID, userID int64, html string) (int, error) {
 
 	// Without the id the message could never be edited or removed.
 	if msg.EphemeralMessageID == 0 {
-		return 0, errors.New("sendMessage: no ephemeral_message_id in the result")
+		return 0, errors.New("sendRichMessage: no ephemeral_message_id in the result")
 	}
 
 	return msg.EphemeralMessageID, nil
 }
 
-// EditEphemeral replaces the HTML text of an ephemeral message.
+// EditEphemeral replaces the rich HTML of an ephemeral message.
 func (b *Bot) EditEphemeral(chatID, userID int64, ephemeralID int, html string) error {
 	return b.postJSON("editEphemeralMessageText", map[string]any{
 		"chat_id": chatID, "receiver_user_id": userID, "ephemeral_message_id": ephemeralID,
-		"text": html, "parse_mode": "HTML",
+		"rich_message": map[string]any{"html": html},
 	})
 }
 

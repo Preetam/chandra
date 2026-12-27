@@ -103,13 +103,13 @@ func TestDraftAndEphemeralMessages(t *testing.T) {
 		require.NoError(t, bot.DeleteEphemeral(-100, 7, id))
 
 		require.Len(t, calls, 3)
-		assert.Equal(t, "sendMessage", calls[0].method)
+		assert.Equal(t, "sendRichMessage", calls[0].method)
 		assert.Equal(t, map[string]any{
-			"chat_id": -100.0, "text": "Looking it up.", "parse_mode": "HTML",
+			"chat_id": -100.0, "rich_message": map[string]any{"html": "Looking it up."},
 			"ephemeral_message_parameters": map[string]any{"receiver_user_id": 7.0},
 		}, calls[0].body)
 		assert.Equal(t, "editEphemeralMessageText", calls[1].method)
-		assert.Equal(t, map[string]any{"chat_id": -100.0, "receiver_user_id": 7.0, "ephemeral_message_id": 42.0, "text": "Found it.", "parse_mode": "HTML"}, calls[1].body)
+		assert.Equal(t, map[string]any{"chat_id": -100.0, "receiver_user_id": 7.0, "ephemeral_message_id": 42.0, "rich_message": map[string]any{"html": "Found it."}}, calls[1].body)
 		assert.Equal(t, "deleteEphemeralMessage", calls[2].method)
 		assert.Equal(t, map[string]any{"chat_id": -100.0, "receiver_user_id": 7.0, "ephemeral_message_id": 42.0}, calls[2].body)
 	})

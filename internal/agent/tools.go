@@ -245,7 +245,7 @@ func ServerTools() []openrouter.Tool {
 		},
 		{
 			Type:       "openrouter:web_fetch",
-			Parameters: map[string]any{"max_uses": 2, "max_content_tokens": 8000},
+			Parameters: map[string]any{"engine": "parallel", "max_uses": 2, "max_content_tokens": 8000},
 		},
 	}
 }

@@ -224,7 +224,6 @@ func (a *app) runNightlyTidyTurn(ctx context.Context, chatID int64, now time.Tim
 	env := agent.InboundEnvelope{Timestamp: now, ChatID: chatID, Sender: agent.SenderSystem, Channel: "nightly_tidy"}
 	engine := *a.engine
 	engine.ReasoningEffort = agent.EffortMax
-	engine.MaxRounds = agent.MaxMaintenanceRoundLoops
 	if _, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory()); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			logModelErr(err)
@@ -299,9 +298,13 @@ func (a *app) runIdleConsolidationTurn(ctx context.Context, chatKey string, chat
 	turnCtx, cancel := context.WithTimeout(ctx, agent.TurnTimeout)
 	defer cancel()
 
+	// A reply can take TurnTimeout, and this pass follows it by idleDelay, so any
+	// longer gap between messages had a pass of its own.
+	since := agent.LastChatStart(snapshot.Msgs, agent.TurnTimeout+a.idleDelay)
+
 	snapshot.Msgs = append(snapshot.Msgs, agent.Message{
 		Role:    agent.RoleUser,
-		Content: agent.BuildIdleConsolidationPrompt(now),
+		Content: agent.BuildIdleConsolidationPrompt(now, since),
 		Sender:  agent.SenderSystem,
 		ChatID:  chatID,
 		Time:    now.In(agent.LoadTimezone()).Format(time.RFC3339),
@@ -309,7 +312,6 @@ func (a *app) runIdleConsolidationTurn(ctx context.Context, chatKey string, chat
 	env := agent.InboundEnvelope{Timestamp: now, ChatID: chatID, Sender: agent.SenderSystem, Channel: "idle_tidy"}
 	engine := *a.engine
 	engine.ReasoningEffort = agent.EffortMax
-	engine.MaxRounds = agent.MaxMaintenanceRoundLoops
 	if _, err := engine.RunTurn(turnCtx, snapshot, env, a.workspace.LoadPersona(), a.workspace.LoadMemory()); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			logModelErr(err)

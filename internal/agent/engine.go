@@ -27,8 +27,6 @@ type Engine struct {
 	Provider *openrouter.ProviderConfig
 	// ReasoningEffort overrides the default "max" effort for this turn.
 	ReasoningEffort string
-	// MaxRounds overrides MaxToolRoundLoops when positive (e.g. for consolidation).
-	MaxRounds int
 	// BatchSize is the number of newly arrived user messages at the tail of
 	// thread.Msgs so all photos in a coalesced album attach on this turn only.
 	BatchSize int
@@ -48,14 +46,10 @@ func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope
 	notes := e.workspaceNotes()
 	logInboundUser(thread.Msgs, env)
 
-	maxRounds := e.MaxRounds
-	if maxRounds <= 0 {
-		maxRounds = MaxToolRoundLoops
-	}
 	var outcome TurnOutcome
 	var turnMsgs []Message
 
-	for round := range maxRounds {
+	for round := range MaxToolRounds {
 		if err := ctx.Err(); err != nil {
 			outcome.Persisted = turnMsgs
 			return outcome, err
@@ -80,7 +74,7 @@ func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope
 		}
 	}
 	outcome.Persisted = turnMsgs
-	return outcome, fmt.Errorf("tool loop exceeded %d rounds", maxRounds)
+	return outcome, fmt.Errorf("tool loop exceeded %d rounds", MaxToolRounds)
 }
 
 // complete runs one model call. With Progress set it streams, so the caller

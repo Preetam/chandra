@@ -278,6 +278,31 @@ func TestEngineProgress(t *testing.T) {
 	})
 }
 
+// A reply that edits several files one at a time needs many rounds.
+func TestEngineFinishesATurnWithManyToolRounds(t *testing.T) {
+	ws := &mockWorkspace{}
+	ws.Test(t)
+	ws.On("Notes").Return([]string{}).Once()
+	ws.On("DataURL", mock.Anything).Return(workspace.MediaURL{}, false).Maybe()
+
+	reg := &agent.Registry{}
+	require.NoError(t, reg.Register(agent.Tool{
+		Name: "save", Parameters: agent.OptionalProps(),
+		Handler: func(context.Context, map[string]any) (agent.ToolResult, error) {
+			return agent.ToolResult{Text: "saved"}, nil
+		},
+	}))
+
+	llm := newMockCompleter(t)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(toolResp("c1", "save", `{}`), nil).Times(12)
+	llm.On("ChatCompletion", mock.Anything, mock.Anything).Return(textResp("All saved."), nil).Once()
+
+	engine := &agent.Engine{Client: llm, Model: "m", Registry: reg, Workspace: ws}
+	out, err := engine.RunTurn(t.Context(), agent.Thread{Msgs: []agent.Message{{Role: "user", Content: "save these"}}}, agent.InboundEnvelope{}, "", "")
+	require.NoError(t, err)
+	assert.Equal(t, "All saved.", out.Reply)
+}
+
 func TestWorkspaceToolStrippingDropsIntermediateProse(t *testing.T) {
 	layout := workspace.NewLayout(t.TempDir())
 	require.NoError(t, layout.EnsureDirs())
@@ -456,7 +481,34 @@ func TestUTF8SafeTruncationAndIdlePrompt(t *testing.T) {
 	require.LessOrEqual(t, len(trunc), agent.MaxToolResultChars)
 	require.Equal(t, strings.ToValidUTF8(trunc, ""), trunc)
 
-	idle := agent.BuildIdleConsolidationPrompt(time.Date(2026, time.December, 12, 21, 30, 0, 0, agent.LoadTimezone()))
+	now := time.Date(2026, time.December, 12, 21, 30, 0, 0, agent.LoadTimezone())
+	idle := agent.BuildIdleConsolidationPrompt(now, now.Add(-10*time.Minute).UTC())
 	require.Contains(t, idle, "Post-chat memory consolidation")
+	require.Contains(t, idle, "your replies since Saturday, Dec 12, 2026 21:20 PST")
 	require.NotContains(t, idle, "2:30 AM")
+}
+
+func TestLastChatStart(t *testing.T) {
+	const maxGap = 7 * time.Minute
+	noon := time.Date(2026, time.December, 12, 12, 0, 0, 0, time.UTC)
+	user := func(at time.Time) agent.Message {
+		return agent.Message{Role: agent.RoleUser, Time: at.Format(time.RFC3339)}
+	}
+	reply := agent.Message{Role: agent.RoleAssistant}
+
+	t.Run("goes back to the first message after a quiet gap", func(t *testing.T) {
+		msgs := []agent.Message{
+			user(noon.Add(-time.Hour)), reply,
+			user(noon), reply, user(noon.Add(6 * time.Minute)), reply, user(noon.Add(12 * time.Minute)), reply,
+		}
+		assert.True(t, noon.Equal(agent.LastChatStart(msgs, maxGap)))
+	})
+
+	t.Run("covers everything when there was no gap", func(t *testing.T) {
+		assert.True(t, noon.Equal(agent.LastChatStart([]agent.Message{user(noon), reply}, maxGap)))
+	})
+
+	t.Run("is zero without a user message", func(t *testing.T) {
+		assert.True(t, agent.LastChatStart([]agent.Message{reply}, maxGap).IsZero())
+	})
 }

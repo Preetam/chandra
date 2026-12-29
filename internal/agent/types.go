@@ -25,10 +25,10 @@ const (
 	ToolCompressThreshold = 200_000
 	// MaxToolResultChars caps one tool output persisted to state.json.
 	MaxToolResultChars = 64_000
-	// MaxToolRoundLoops bounds tool-call iterations in one interactive turn.
-	MaxToolRoundLoops = 8
-	// MaxMaintenanceRoundLoops bounds tool-call iterations during memory consolidation.
-	MaxMaintenanceRoundLoops = 16
+	// MaxToolRounds stops a turn that keeps calling tools without answering. It
+	// only guards against a loop, since the timeouts below bound a turn's length,
+	// so it sits well above the 16 rounds the busiest maintenance pass has used.
+	MaxToolRounds = 24
 	// MaxOutboundFiles caps files queued by send_file in a single reply.
 	MaxOutboundFiles = 5
 	// TurnTimeout bounds an interactive chat turn or due reminder turn.

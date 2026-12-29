@@ -55,7 +55,7 @@ To ping someone in a group chat, the model writes `[[Alex|1000000001]]`, which C
 
 - **Heartbeats**: run at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT, read-only, over `HEARTBEAT.md` and a bounded recent window (last 7 days or 24 messages, max 20k tokens). If nothing needs attention, the model replies `[[no response]]` and nothing is sent or saved. A live user message cancels an in-flight heartbeat immediately.
 - **Timed & recurring reminders**: bullet lines in `notes/reminders.md` with either `YYYY-MM-DD HH:MM` (one-off) or `daily HH:MM` (recurring), plus an optional `chat:<id>` target so 1:1 reminders fire in 1:1 instead of the group chat. Checked locally every minute (zero tokens); the model only runs when due.
-- **Memory consolidation**: runs silently 4 minutes after a chat goes quiet (while the prompt cache is warm), plus a 2:30 AM PT cross-chat sweep over the last 36 hours.
+- **Memory consolidation**: runs silently 4 minutes after a chat goes quiet (while the prompt cache is warm), plus a 2:30 AM PT cross-chat sweep over the last 36 hours. The post-chat pass first traces each fact Chandra stated in the chat that just ended back to a source. A mistake that matters is fixed in the files and left as a "Correct next time" line in `MEMORY.md`, which the next live reply in that chat opens with and then deletes.
 
 ### Prompt caching
 

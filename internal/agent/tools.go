@@ -88,7 +88,7 @@ func (r *Registry) Call(ctx context.Context, name, rawArgs string) (ToolResult, 
 }
 
 // RegisterBuiltinTools adds list_files, read_file, write_file, edit_file,
-// delete_file, send_file, and eval backed by ws.
+// delete_file, send_file, and mz_eval backed by ws.
 func RegisterBuiltinTools(r *Registry, ws workspace.Store) error {
 	builtins := []Tool{
 		listFilesTool(ws),

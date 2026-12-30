@@ -153,7 +153,7 @@ func TestBuiltinToolsRegisteredAndClean(t *testing.T) {
 	for _, d := range reg.Definitions() {
 		names[d.Function.Name] = true
 	}
-	for _, want := range []string{"list_files", "read_file", "write_file", "edit_file", "send_file", "eval"} {
+	for _, want := range []string{"list_files", "read_file", "write_file", "edit_file", "send_file", "mz_eval"} {
 		require.True(t, names[want], "missing %s", want)
 	}
 	for _, legacy := range []string{"read_memory", "edit_memory", "read_persona", "edit_persona", "read_always", "edit_always"} {

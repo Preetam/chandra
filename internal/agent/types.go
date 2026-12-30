@@ -62,7 +62,7 @@ const (
 	ToolEditFile   = "edit_file"
 	ToolDeleteFile = "delete_file"
 	ToolSendFile   = "send_file"
-	ToolEval       = "eval"
+	ToolEval       = "mz_eval"
 )
 
 // LoadTimezone returns the configured household location, falling back to time.Local.

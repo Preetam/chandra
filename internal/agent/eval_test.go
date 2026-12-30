@@ -1,84 +1,55 @@
 package agent_test
 
 import (
-	"context"
 	"testing"
 	"time"
 
 	"github.com/Preetam/chandra/internal/agent"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestEvalCELMathDurationsAndDates(t *testing.T) {
-	now := time.Date(2026, time.December, 11, 19, 30, 0, 0, agent.LoadTimezone())
-	cases := []struct {
-		name string
-		expr string
-		want string
-	}{
-		{
-			name: "budget delta exact",
-			expr: "12684.15 - (4150.0 + 3076.67 + 833.33 + 362.52 + 4053.01 + 525.04)",
-			want: "-316.42",
-		},
-		{
-			name: "pace diff in seconds",
-			expr: `duration("11m16s") - duration("10m51s")`,
-			want: "25s",
-		},
-		{
-			name: "pace average via avg helper",
-			expr: `avg([duration("11m16s"), duration("10m51s"), duration("9m43s"), duration("9m31s"), duration("9m49s")])`,
-			want: "10m14s",
-		},
-		{
-			name: "days helper and days_between",
-			expr: `{"finish": timestamp("2026-12-12T00:00:00-08:00") + days(18), "until_fsa": int(math.round(days_between(now, timestamp("2026-12-31T19:30:00-08:00"))))}`,
-			want: `{"finish":"2026-12-30T00:00:00-08:00","until_fsa":20}`,
-		},
-		{
-			name: "days accepts double from math.ceil",
-			expr: `timestamp("2026-12-13T00:00:00-08:00") + days(math.ceil(double(170 - 41) / 7.0) - 1.0)`,
-			want: "2026-12-31T00:00:00-08:00",
-		},
-		{
-			name: "nested list formats durations cleanly",
-			expr: `[duration("11m16s") - duration("9m31s"), avg([10, 20, 30])]`,
-			want: `["1m45s",20]`,
-		},
-		{
-			name: "math helpers",
-			expr: `math.greatest([4437, 4797, 4615]) - 4150`,
-			want: "647",
-		},
-		{
-			name: "reading days remaining",
-			expr: `int(math.ceil(double(170 - 41) / 8.0))`,
-			want: "17",
-		},
-		{
-			name: "cel bind with rounding",
-			expr: `cel.bind(monthly, 4578.05, math.round(monthly * 12.0 * 100.0) / 100.0)`,
-			want: "54936.6",
-		},
-	}
+func TestEvalMZ(t *testing.T) {
+	now := time.Date(2026, time.December, 12, 3, 30, 0, 0, time.UTC)
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := agent.EvalCEL(context.Background(), tc.expr, now)
+	for name, tc := range map[string]struct{ source, want string }{
+		"whole numbers and decimals mix":    {`(- 12684.15 4150)`, `8534.15`},
+		"binary rounding is hidden":         {`(* 1.15 800)`, `920`},
+		"rounding reaches nested values":    {`{"totals" [(* 1.15 800)]}`, `{"totals":[920]}`},
+		"printed text comes first":          {`(print "tax") 3`, "tax\n3"},
+		"now is household time":             {`(time.now)`, `2026-12-11T19:30:00-08:00`},
+		"days count from today":             {`(time.days-between (time.now) "2026-12-31")`, `20`},
+		"winter times are household":        {`(time.parse "2026-12-12T09:00:00")`, `2026-12-12T09:00:00-08:00`},
+		"summer times are household":        {`(time.parse "2027-05-12T09:00:00")`, `2027-05-12T09:00:00-07:00`},
+		"other offsets show as household":   {`(time.parse "2027-01-24T04:00:00Z")`, `2027-01-23T20:00:00-08:00`},
+		"a day later across a clock change": {`(time.add-date "2027-03-13T09:00:00" 0 0 1)`, `2027-03-14T09:00:00-07:00`},
+		"average pace":                      {`(time.format-duration (mean (map ["11m16s" "10m51s" "9m43s"] time.duration)))`, `10m36.666666667s`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := agent.EvalMZ(t.Context(), tc.source, now)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want, got)
 		})
 	}
-}
 
-func TestEvalCELRejectsInvalidAndMixedTypesCleanly(t *testing.T) {
-	_, err := agent.EvalCEL(context.Background(), "", time.Now())
-	require.Error(t, err)
+	for name, source := range map[string]string{
+		"an empty program":          ` `,
+		"a missing parenthesis":     `(+ 1 (* 2 3)`,
+		"division by zero":          `(/ 1 0)`,
+		"reading files":             `(fs.read "/etc/passwd")`,
+		"a program that never ends": `(define loop (lambda (n) (loop (+ n 1)))) (loop 0)`,
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			_, err := agent.EvalMZ(t.Context(), source, now)
+			assert.Error(t, err)
+		})
+	}
 
-	_, err = agent.EvalCEL(context.Background(), "12684.15 - 4150", time.Now())
-	require.Error(t, err)
+	t.Run("each call starts fresh", func(t *testing.T) {
+		_, err := agent.EvalMZ(t.Context(), `(define x 1)`, now)
+		require.NoError(t, err)
 
-	_, err = agent.EvalCEL(context.Background(), "1 / 0", time.Now())
-	require.Error(t, err)
+		_, err = agent.EvalMZ(t.Context(), `x`, now)
+		assert.Error(t, err)
+	})
 }

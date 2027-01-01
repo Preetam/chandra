@@ -1,9 +1,9 @@
 module github.com/Preetam/chandra
 
-go 1.24.12
+go 1.25.14
 
 require (
-	github.com/Preetam/mz v0.1.1-0.20261230233314-8bb0e0aafdd9
+	github.com/Preetam/mz v0.3.1
 	github.com/stretchr/testify v1.11.1
 )
 

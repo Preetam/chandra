@@ -103,7 +103,7 @@ Commands: `/cancel` (stop current turn or clear buffered message), `/reset` (cle
 
 ## Setup
 
-Requires Go 1.24+, a Telegram bot token ([@BotFather](https://t.me/BotFather)), and an [OpenRouter](https://openrouter.ai) API key. For group chats, disable Group Privacy in BotFather (`/setprivacy` -> `Disable`).
+Requires Go 1.25+, a Telegram bot token ([@BotFather](https://t.me/BotFather)), and an [OpenRouter](https://openrouter.ai) API key. For group chats, disable Group Privacy in BotFather (`/setprivacy` -> `Disable`).
 
 ```bash
 export TELEGRAM_BOT_TOKEN="123456:ABC..."

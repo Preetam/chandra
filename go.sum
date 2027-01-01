@@ -1,5 +1,5 @@
-github.com/Preetam/mz v0.1.1-0.20261230233314-8bb0e0aafdd9 h1:LZyLXr8vPGkb+6Iu6hdGNHhdSqYPz/VU8F5YchuD1Tc=
-github.com/Preetam/mz v0.1.1-0.20261230233314-8bb0e0aafdd9/go.mod h1:Nkycd7J7X402AhlbbaB4hdOvTja2vT4a2P+PAtvDFhs=
+github.com/Preetam/mz v0.3.1 h1:CTlWcoxyPfmB6Ra/p47mLGCEioqS1gSTbJAwn/tz++g=
+github.com/Preetam/mz v0.3.1/go.mod h1:W/TuQnq9dkckcZfvCPkFm8SxwKKON4CA0KT2TBzqqIo=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=

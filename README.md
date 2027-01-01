@@ -134,6 +134,7 @@ data/
   private/<chat_id>/                      # One private chat's own MEMORY.md, notes/, and inbox/
   backups/persona/PERSONA-YYYY-MM-DD.md   # Daily snapshot (newest 30 kept)
   backups/memory/MEMORY-YYYY-MM-DD.md     # Daily snapshot (newest 30 kept)
+  backups/private/<chat_id>/              # Daily snapshot of each private MEMORY.md (newest 30 kept)
   backups/deleted/                        # Archived notes removed by delete_file (newest 30 kept)
 ```
 

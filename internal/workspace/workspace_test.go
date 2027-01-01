@@ -265,6 +265,12 @@ func TestPrivateFiles(t *testing.T) {
 		assert.Contains(t, own, "private/7/MEMORY.md")
 		assert.Contains(t, own, "private/7/notes/gift.md")
 
+		_, _, err = fs.BackupStanding(time.Date(2026, time.October, 15, 2, 30, 0, 0, time.UTC))
+		require.NoError(t, err)
+		bak, err := os.ReadFile(filepath.Join(fs.Root(), "backups", "private", "7", "MEMORY-2026-10-15.md"))
+		require.NoError(t, err)
+		assert.Equal(t, "- surprise dinner\n", string(bak))
+
 		_, err = fs.Write("private/7/state.json", "nope")
 		assert.Error(t, err)
 

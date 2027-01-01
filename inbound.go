@@ -66,25 +66,25 @@ func (a *app) ingestInbound(ctx context.Context, msg *telegram.Message) (inbound
 	case telegram.AttachmentNone:
 		return inboundInput{Text: caption}, nil
 	case telegram.AttachmentVoice:
-		text, err := a.transcribeVoice(ctx, msg.MessageID, att, caption)
+		text, err := a.transcribeVoice(ctx, msg, att, caption)
 		return inboundInput{Text: text, Voice: true}, err
 	case telegram.AttachmentPhoto, telegram.AttachmentImageDoc:
-		saved, err := a.saveInboundFile(ctx, msg.MessageID, att, workspace.MaxImageBytes)
+		saved, err := a.saveInboundFile(ctx, msg, att, workspace.MaxImageBytes)
 		return inboundInput{Text: caption, File: saved}, err
 	default:
-		saved, err := a.saveInboundFile(ctx, msg.MessageID, att, workspace.MaxOutboundBytes)
+		saved, err := a.saveInboundFile(ctx, msg, att, workspace.MaxOutboundBytes)
 		return inboundInput{Text: caption, File: saved}, err
 	}
 }
 
-func (a *app) transcribeVoice(ctx context.Context, msgID int, att telegram.InboundAttachment, caption string) (string, error) {
+func (a *app) transcribeVoice(ctx context.Context, msg *telegram.Message, att telegram.InboundAttachment, caption string) (string, error) {
 	if a.speech == nil {
 		return "", errUnheard
 	}
 	if att.Size > workspace.MaxOutboundBytes {
 		return "", errFileTooLarge
 	}
-	dest, err := a.downloadToInbox(ctx, msgID, att, workspace.MaxOutboundBytes)
+	dest, err := a.downloadToInbox(ctx, msg, att, workspace.MaxOutboundBytes)
 	if err != nil {
 		return "", err
 	}
@@ -109,15 +109,15 @@ func (a *app) transcribeVoice(ctx context.Context, msgID int, att telegram.Inbou
 	return caption + "\n" + transcript, nil
 }
 
-func (a *app) saveInboundFile(ctx context.Context, msgID int, att telegram.InboundAttachment, limit int64) (savedFile, error) {
+func (a *app) saveInboundFile(ctx context.Context, msg *telegram.Message, att telegram.InboundAttachment, limit int64) (savedFile, error) {
 	if err := validateInboundSize(att, limit); err != nil {
 		return savedFile{}, err
 	}
-	dest, err := a.downloadToInbox(ctx, msgID, att, limit)
+	dest, err := a.downloadToInbox(ctx, msg, att, limit)
 	if err != nil {
 		return savedFile{}, mapDownloadSizeErr(att, err)
 	}
-	return buildSavedFile(dest, att), nil
+	return a.buildSavedFile(dest, att), nil
 }
 
 func validateInboundSize(att telegram.InboundAttachment, limit int64) error {
@@ -147,20 +147,28 @@ func mapDownloadSizeErr(att telegram.InboundAttachment, err error) error {
 	}
 }
 
-func (a *app) downloadToInbox(ctx context.Context, msgID int, att telegram.InboundAttachment, limit int64) (string, error) {
-	if err := a.layout.EnsureDirs(); err != nil {
+// downloadToInbox saves an attachment to the shared inbox/, or to the sender's
+// private inbox when it arrives in a 1:1 chat, so the group cannot open it.
+func (a *app) downloadToInbox(ctx context.Context, msg *telegram.Message, att telegram.InboundAttachment, limit int64) (string, error) {
+	dir := filepath.Join(a.layout.Root, filepath.FromSlash(workspace.PrivateDir(msg.Chat.ID)), "inbox")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	dest := filepath.Join(a.layout.Inbox, workspace.InboundName(msgID, att.Name))
+
+	dest := filepath.Join(dir, workspace.InboundName(msg.MessageID, att.Name))
 	if err := a.bot.DownloadFile(ctx, att.FileID, dest, limit); err != nil {
 		return "", err
 	}
 	return dest, nil
 }
 
-func buildSavedFile(dest string, att telegram.InboundAttachment) savedFile {
+func (a *app) buildSavedFile(dest string, att telegram.InboundAttachment) savedFile {
 	name := filepath.Base(dest)
 	saved := savedFile{Rel: "inbox/" + name, Name: name}
+	if rel, err := filepath.Rel(a.layout.Root, dest); err == nil {
+		saved.Rel = filepath.ToSlash(rel)
+	}
+
 	if fi, err := os.Stat(dest); err == nil {
 		saved.Size = fi.Size()
 	}

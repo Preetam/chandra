@@ -65,7 +65,7 @@ func (m *mockWorkspace) Root() string           { return m.Called().String(0) }
 func (m *mockWorkspace) LoadPersona() string    { return m.Called().String(0) }
 func (m *mockWorkspace) LoadMemory() string     { return m.Called().String(0) }
 func (m *mockWorkspace) Load(rel string) string { return m.Called(rel).String(0) }
-func (m *mockWorkspace) Notes() []string        { return m.Called().Get(0).([]string) }
+func (m *mockWorkspace) Notes(int64) []string   { return m.Called().Get(0).([]string) }
 func (m *mockWorkspace) List(dir string) (string, error) {
 	a := m.Called(dir)
 	return a.String(0), a.Error(1)
@@ -510,5 +510,81 @@ func TestLastChatStart(t *testing.T) {
 
 	t.Run("is zero without a user message", func(t *testing.T) {
 		assert.True(t, agent.LastChatStart([]agent.Message{reply}, maxGap).IsZero())
+	})
+}
+
+func TestPrivateChatFiles(t *testing.T) {
+	setup := func(t *testing.T) (*workspace.FS, *agent.Registry) {
+		t.Helper()
+
+		layout := workspace.NewLayout(t.TempDir())
+		require.NoError(t, layout.EnsureDirs())
+		ws := workspace.New(layout)
+
+		_, err := ws.Write("private/7/MEMORY.md", "- surprise dinner on the 23rd\n")
+		require.NoError(t, err)
+		_, err = ws.Write("private/7/notes/gift.md", "- green lamp\n")
+		require.NoError(t, err)
+
+		reg := &agent.Registry{}
+		require.NoError(t, agent.RegisterBuiltinTools(reg, ws))
+
+		return ws, reg
+	}
+
+	// ask runs one turn in chatID where the model reads the private note, and
+	// returns the first request and what the tool told the model.
+	ask := func(t *testing.T, chatID int64) (openrouter.ChatCompletionRequest, string) {
+		t.Helper()
+
+		ws, reg := setup(t)
+		llm := newMockCompleter(t)
+		llm.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("Done."), nil).Once()
+		llm.On("ChatCompletion", mock.Anything, mock.Anything).
+			Return(toolResp("c1", "read_file", `{"path":"private/7/notes/gift.md"}`), nil).Once()
+
+		engine := &agent.Engine{Client: llm, Model: "m", Registry: reg, Workspace: ws}
+		_, err := engine.RunTurn(t.Context(), agent.Thread{Msgs: []agent.Message{{Role: "user", Content: "gift?"}}},
+			agent.InboundEnvelope{ChatID: chatID}, "", "Shared board.")
+		require.NoError(t, err)
+
+		second := llm.request(1).Messages
+
+		return llm.request(0), second[len(second)-1].Content
+	}
+
+	prompt := func(req openrouter.ChatCompletionRequest) string {
+		var all strings.Builder
+		for _, m := range req.Messages {
+			all.WriteString(m.Content)
+		}
+
+		return all.String()
+	}
+
+	t.Run("its own chat sees the private memory and notes", func(t *testing.T) {
+		req, toolResult := ask(t, 7)
+
+		assert.Contains(t, prompt(req), "Shared board.")
+		assert.Contains(t, prompt(req), "surprise dinner")
+		assert.Contains(t, prompt(req), "private/7/notes/gift.md")
+		assert.Equal(t, "- green lamp\n", toolResult)
+	})
+
+	t.Run("the group sees none of it", func(t *testing.T) {
+		req, toolResult := ask(t, -100)
+
+		assert.Contains(t, prompt(req), "Shared board.")
+		assert.NotContains(t, prompt(req), "surprise dinner")
+		assert.NotContains(t, prompt(req), "gift.md")
+		assert.NotContains(t, toolResult, "lamp")
+	})
+
+	t.Run("another private chat sees none of it", func(t *testing.T) {
+		req, toolResult := ask(t, 8)
+
+		assert.NotContains(t, prompt(req), "surprise dinner")
+		assert.NotContains(t, prompt(req), "gift.md")
+		assert.NotContains(t, toolResult, "lamp")
 	})
 }

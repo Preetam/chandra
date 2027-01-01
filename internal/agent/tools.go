@@ -19,6 +19,25 @@ var ToolExecTimeout = 20 * time.Second
 // ToolHandler executes one tool call and returns its structured ToolResult.
 type ToolHandler func(ctx context.Context, args map[string]any) (ToolResult, error)
 
+var errNotVisible = errors.New("this chat cannot open that path")
+
+type chatIDKey struct{}
+
+// WithChat records which chat a turn runs in, which decides the private files
+// its file tools may open.
+func WithChat(ctx context.Context, chatID int64) context.Context {
+	return context.WithValue(ctx, chatIDKey{}, chatID)
+}
+
+func visiblePath(ctx context.Context, rel string) (string, error) {
+	chatID, _ := ctx.Value(chatIDKey{}).(int64)
+	if !workspace.Visible(rel, chatID) {
+		return "", errNotVisible
+	}
+
+	return rel, nil
+}
+
 // Tool describes one local capability exposed to the model.
 type Tool struct {
 	Name        string
@@ -116,8 +135,25 @@ func listFilesTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			out, err := ws.List(StringArg(args, "dir"))
-			return ToolResult{Text: out}, err
+			dir, err := visiblePath(ctx, StringArg(args, "dir"))
+			if err != nil {
+				return ToolResult{}, err
+			}
+
+			out, err := ws.List(dir)
+			if err != nil || dir != "" {
+				return ToolResult{Text: out}, err
+			}
+
+			// A full listing in a private chat also shows that chat's own files.
+			chatID, _ := ctx.Value(chatIDKey{}).(int64)
+			if own := workspace.PrivateDir(chatID); own != "" {
+				if more, err := ws.List(own); err == nil && more != "(empty)" {
+					out = strings.TrimPrefix(out+"\n", "(empty)\n") + more
+				}
+			}
+
+			return ToolResult{Text: out}, nil
 		},
 	}
 }
@@ -131,7 +167,12 @@ func readFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			res, err := ws.Read(StringArg(args, "path"))
+			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			if err != nil {
+				return ToolResult{}, err
+			}
+
+			res, err := ws.Read(rel)
 			if err != nil {
 				return ToolResult{}, err
 			}
@@ -153,7 +194,12 @@ func writeFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			out, err := ws.Write(StringArg(args, "path"), StringArg(args, "content"))
+			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			if err != nil {
+				return ToolResult{}, err
+			}
+
+			out, err := ws.Write(rel, StringArg(args, "content"))
 			return ToolResult{Text: out}, err
 		},
 	}
@@ -173,7 +219,12 @@ func editFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			out, err := ws.Edit(StringArg(args, "path"), StringArg(args, "old_text"), StringArg(args, "new_text"))
+			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			if err != nil {
+				return ToolResult{}, err
+			}
+
+			out, err := ws.Edit(rel, StringArg(args, "old_text"), StringArg(args, "new_text"))
 			return ToolResult{Text: out}, err
 		},
 	}
@@ -188,7 +239,12 @@ func deleteFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			out, err := ws.Delete(StringArg(args, "path"))
+			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			if err != nil {
+				return ToolResult{}, err
+			}
+
+			out, err := ws.Delete(rel)
 			return ToolResult{Text: out}, err
 		},
 	}
@@ -210,7 +266,12 @@ func sendFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			return queueOutboundFile(ws, StringArg(args, "path"), StringArg(args, "kind"))
+			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			if err != nil {
+				return ToolResult{}, err
+			}
+
+			return queueOutboundFile(ws, rel, StringArg(args, "kind"))
 		},
 	}
 }

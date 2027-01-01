@@ -33,6 +33,8 @@ The model manages its own markdown files inside `CHANDRA_DATA_DIR`:
 - `MEMORY.md` — short (~1–2 KB) active board of confirmed dates, open tasks, and pointers to topic files.
 - `notes/*.md` — detail files created by the model (`notes/groceries.md`, `notes/reminders.md`, etc.).
 
+Those files are shared: every chat can read them. Each private chat also has a folder no other chat can open, `private/<chat_id>/`, with its own `MEMORY.md` (loaded right after the shared one), `notes/`, reminders, and `inbox/`. What someone tells Chandra in a 1:1 and would not say in the group is kept there. Group turns, check-ins, and the 2:30 AM pass run without access to any private folder, and the 2:30 AM pass reads only group messages, so nothing private can be carried into a shared file or a group reply.
+
 Every date, plan, or task written to memory carries a source tag (`[Alex, Dec 11]`) so scheduled passes do not mix guesses with confirmed facts.
 
 ### Message envelope
@@ -54,7 +56,7 @@ To ping someone in a group chat, the model writes `[[Alex|1000000001]]`, which C
 ### Scheduled check-ins, reminders, and consolidation
 
 - **Heartbeats**: run at 7:30 AM, 12:00 PM, 3:00 PM, 7:30 PM, and 11:00 PM PT, read-only, over `HEARTBEAT.md` and a bounded recent window (last 7 days or 24 messages, max 20k tokens). If nothing needs attention, the model replies `[[no response]]` and nothing is sent or saved. A live user message cancels an in-flight heartbeat immediately.
-- **Timed & recurring reminders**: bullet lines in `notes/reminders.md` with either `YYYY-MM-DD HH:MM` (one-off) or `daily HH:MM` (recurring), plus an optional `chat:<id>` target so 1:1 reminders fire in 1:1 instead of the group chat. Checked locally every minute (zero tokens); the model only runs when due.
+- **Timed & recurring reminders**: bullet lines in `notes/reminders.md` with either `YYYY-MM-DD HH:MM` (one-off) or `daily HH:MM` (recurring), plus an optional `chat:<id>` target. Reminders asked for in a 1:1 live in `private/<chat_id>/notes/reminders.md` and fire only in that chat. Checked locally every minute (zero tokens); the model only runs when due.
 - **Memory consolidation**: runs silently 4 minutes after a chat goes quiet (while the prompt cache is warm), plus a 2:30 AM PT cross-chat sweep over the last 36 hours. The post-chat pass first traces each fact Chandra stated in the chat that just ended back to a source. A mistake that matters is fixed in the files and left as a "Correct next time" line in `MEMORY.md`, which the next live reply in that chat opens with and then deletes.
 
 ### Prompt caching
@@ -90,7 +92,7 @@ In practice, this keeps ~80–85% of prompt tokens cached overall (90–99% on a
 - **No edit amnesia**: `list_files` and text-only `read_file` outputs are stripped from `state.json` after a turn, while `write_file` and `edit_file` stay so later turns know an edit happened.
 - **Forged envelopes & Telegram markup**: any `<message>` blocks emitted by the model are stripped (`StripAssistantEnvelopes`). Mentions are held in NUL-delimited placeholders during HTML escaping; if Telegram rejects HTML or a deleted reply target, delivery retries as plain text or without the quote.
 - **Per-chat concurrency**: one `chatSlot` per chat holds the active run, queue, pending burst batch, timers, `batchSeq`, and reset generation `gen`. Network calls never hold the mutex, and stale turns from before `/reset` cannot commit or reply.
-- **Filesystem & sandbox**: all reads/writes are jailed to `CHANDRA_DATA_DIR` with ancestor symlink checks. Agent writes are limited to `PERSONA.md`, `MEMORY.md`, and `notes/`. Writes use temp-file + `fsync` + atomic rename. Update offsets persist before launching work. `mz_eval` runs each program in a new [mz](https://github.com/Preetam/mz) runtime with a step limit and no access to files or the network. Bot tokens are redacted from logs.
+- **Filesystem & sandbox**: all reads/writes are jailed to `CHANDRA_DATA_DIR` with ancestor symlink checks. Agent writes are limited to `PERSONA.md`, `MEMORY.md`, and `notes/` (shared, or the chat's own under `private/<chat_id>/`), and the file tools cannot open `state.json`, `backups/`, or another chat's private folder. Writes use temp-file + `fsync` + atomic rename. Update offsets persist before launching work. `mz_eval` runs each program in a new [mz](https://github.com/Preetam/mz) runtime with a step limit and no access to files or the network. Bot tokens are redacted from logs.
 - **Retries without storms**: OpenRouter chat and Whisper retry HTTP 429, JSON-body `code: 429`, and 502/503/504 with exponential backoff. Scheduled jobs enforce a 10-minute attempt cooldown and only record completion timestamps on success.
 
 ### Tools and commands
@@ -128,9 +130,11 @@ data/
   MEMORY.md                               # Compact active board and pointers
   HEARTBEAT.md                            # Scheduled check-in guidelines
   notes/                                  # Agent-created topic files and reminders
-  inbox/                                  # Files and photos received from Telegram
+  inbox/                                  # Files and photos received in the group
+  private/<chat_id>/                      # One private chat's own MEMORY.md, notes/, and inbox/
   backups/persona/PERSONA-YYYY-MM-DD.md   # Daily snapshot (newest 30 kept)
   backups/memory/MEMORY-YYYY-MM-DD.md     # Daily snapshot (newest 30 kept)
+  backups/private/<chat_id>/              # Daily snapshot of each private MEMORY.md (newest 30 kept)
   backups/deleted/                        # Archived notes removed by delete_file (newest 30 kept)
 ```
 

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Preetam/chandra/internal/agent"
@@ -115,6 +117,16 @@ func heartbeatRanRecently(lastAt int64, now time.Time) bool {
 
 func (a *app) checkDueRemindersAt(now time.Time) bool {
 	due := dueReminders(a.layout.RemindersMD, now, a.primaryChatID)
+
+	// A private chat's own reminders can only ever fire in that chat.
+	for id := range a.allowed {
+		path := filepath.Join(a.layout.Root, filepath.FromSlash(privateReminders(id)))
+		for _, r := range dueReminders(path, now, id) {
+			r.chatID = id
+			due = append(due, r)
+		}
+	}
+
 	if len(due) == 0 {
 		return false
 	}
@@ -194,7 +206,7 @@ func (a *app) startMemoryPassLocked(chatID int64, now time.Time) bool {
 		return false
 	}
 	a.tidyRunning = true
-	digest := digestThreads(a.state.Threads, now)
+	digest := digestThreads(visibleThreads(a.state.Threads, chatID), now)
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -232,6 +244,24 @@ func (a *app) runNightlyTidyTurn(ctx context.Context, chatID int64, now time.Tim
 	}
 	a.recordTidyCompleted(now)
 	slog.Info("nightly memory consolidation completed")
+}
+
+func privateReminders(chatID int64) string {
+	return workspace.PrivateDir(chatID) + "/notes/reminders.md"
+}
+
+// visibleThreads keeps the chats a memory pass running for chatID may read: the
+// group chats and chatID itself. Another private chat's messages stay out, so
+// the pass cannot carry them into shared files.
+func visibleThreads(threads map[string]agent.Thread, chatID int64) map[string]agent.Thread {
+	out := map[string]agent.Thread{}
+	for key, thread := range threads {
+		if strings.HasPrefix(key, "-") || key == strconv.FormatInt(chatID, 10) {
+			out[key] = thread
+		}
+	}
+
+	return out
 }
 
 func (a *app) recordTidyCompleted(now time.Time) {
@@ -358,7 +388,13 @@ func (a *app) runHeartbeatTurn(ctx context.Context, chatKey string, chatID int64
 }
 
 func (a *app) runReminderTurn(ctx context.Context, chatKey string, chatID int64, gen int, now time.Time, dailyKey string) {
-	reminders := a.workspace.Load("notes/reminders.md")
+	var reminders string
+	for _, rel := range []string{"notes/reminders.md", privateReminders(chatID)} {
+		if text := a.workspace.Load(rel); text != "" {
+			reminders += "--- " + rel + " ---\n" + text + "\n\n"
+		}
+	}
+
 	if reminders == "" {
 		return
 	}

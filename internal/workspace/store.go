@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -36,7 +38,7 @@ type Store interface {
 	LoadPersona() string
 	LoadMemory() string
 	Load(rel string) string
-	Notes() []string
+	Notes(chatID int64) []string
 	List(dir string) (string, error)
 	Write(rel, content string) (string, error)
 	Edit(rel, oldText, newText string) (string, error)
@@ -226,14 +228,49 @@ func (f *FS) checkNoSymlinkEscape(abs string) error {
 	}
 }
 
-func isWritableWorkspacePath(clean string) bool {
-	if clean == "MEMORY.md" || clean == "PERSONA.md" {
+var privatePrefixRe = regexp.MustCompile(`^private/\d+/`)
+
+// PrivateDir returns the folder that only chatID's own turns can open, or ""
+// for a group chat (Telegram gives groups negative IDs), which has none.
+func PrivateDir(chatID int64) string {
+	if chatID <= 0 {
+		return ""
+	}
+
+	return "private/" + strconv.FormatInt(chatID, 10)
+}
+
+// Visible reports whether a turn running in chatID may name rel. Shared files
+// are visible everywhere; private/<id>/ only to chat <id>. state.json holds
+// every chat's history and backups/ holds old copies of every file, so the
+// model can open neither.
+func Visible(rel string, chatID int64) bool {
+	clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+	if clean == "state.json" || clean == "backups" || strings.HasPrefix(clean, "backups/") {
+		return false
+	}
+
+	if clean != "private" && !strings.HasPrefix(clean, "private/") {
 		return true
 	}
-	return isNotesFilePath(clean)
+
+	dir := PrivateDir(chatID)
+
+	return dir != "" && (clean == dir || strings.HasPrefix(clean, dir+"/"))
+}
+
+// A private folder mirrors the shared layout: its own MEMORY.md and notes/.
+func isWritableWorkspacePath(clean string) bool {
+	if clean == "PERSONA.md" {
+		return true
+	}
+
+	return privatePrefixRe.ReplaceAllString(clean, "") == "MEMORY.md" || isNotesFilePath(clean)
 }
 
 func isNotesFilePath(clean string) bool {
+	clean = privatePrefixRe.ReplaceAllString(clean, "")
+
 	return strings.HasPrefix(clean, "notes/") && clean != "notes/"
 }
 

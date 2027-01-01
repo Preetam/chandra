@@ -43,7 +43,9 @@ type Engine struct {
 func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope, persona, memory string) (TurnOutcome, error) {
 	tools := append(e.Registry.Definitions(), ServerTools()...)
 	sysPrompt := BuildSystemPrompt(thread, persona)
-	notes := e.workspaceNotes()
+	notes := e.workspaceNotes(env.ChatID)
+	memory += e.privateMemory(env.ChatID)
+	ctx = WithChat(ctx, env.ChatID)
 	logInboundUser(thread.Msgs, env)
 
 	var outcome TurnOutcome
@@ -93,11 +95,27 @@ func (e *Engine) complete(ctx context.Context, req *openrouter.ChatCompletionReq
 	return e.Client.ChatCompletion(ctx, req)
 }
 
-func (e *Engine) workspaceNotes() []string {
+func (e *Engine) workspaceNotes(chatID int64) []string {
 	if e.Workspace == nil {
 		return nil
 	}
-	return e.Workspace.Notes()
+	return e.Workspace.Notes(chatID)
+}
+
+// privateMemory returns a private chat's own MEMORY.md as a block to follow the
+// shared one. A group chat has none, so private text never reaches its prompt.
+func (e *Engine) privateMemory(chatID int64) string {
+	dir := workspace.PrivateDir(chatID)
+	if e.Workspace == nil || dir == "" {
+		return ""
+	}
+
+	text := e.Workspace.Load(dir + "/MEMORY.md")
+	if text == "" {
+		return ""
+	}
+
+	return "\n\n--- " + dir + "/MEMORY.md (only this chat sees it) ---\n" + text
 }
 
 func (e *Engine) buildRequest(sysPrompt, memory string, notes []string, prior, turnMsgs []Message, tools []openrouter.Tool) *openrouter.ChatCompletionRequest {

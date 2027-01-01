@@ -84,15 +84,25 @@ func (f *FS) Load(rel string) string {
 	return loadMarkdown(filepath.Join(f.layout.Root, filepath.FromSlash(rel)), rel)
 }
 
-// Notes returns sorted relative paths (e.g. "notes/groceries.md") under notes/.
-func (f *FS) Notes() []string {
+// Notes returns sorted relative paths (e.g. "notes/groceries.md") of the shared
+// notes plus, for a private chat, that chat's own notes.
+func (f *FS) Notes(chatID int64) []string {
 	if f == nil || f.layout.Root == "" {
 		return nil
 	}
+
+	dirs := []string{"notes"}
+	if dir := PrivateDir(chatID); dir != "" {
+		dirs = append(dirs, dir+"/notes")
+	}
+
 	var out []string
-	f.walkSub("notes", func(rel string, _ fs.DirEntry) {
-		out = append(out, rel)
-	})
+	for _, dir := range dirs {
+		f.walkSub(dir, func(rel string, _ fs.DirEntry) {
+			out = append(out, rel)
+		})
+	}
+
 	slices.Sort(out)
 	return out
 }
@@ -108,6 +118,11 @@ func (f *FS) List(dir string) (string, error) {
 	f.appendTopLevel(&entries, cleanDir)
 	f.appendSubdir(&entries, "notes", cleanDir)
 	f.appendSubdir(&entries, "inbox", cleanDir)
+
+	// Private folders are listed only when asked for by name, never by default.
+	if strings.HasPrefix(cleanDir, "private/") {
+		f.appendSubdir(&entries, cleanDir, cleanDir)
+	}
 
 	slices.Sort(entries)
 	if len(entries) == 0 {
@@ -280,7 +295,7 @@ func applyEdit(name, cur, oldText, newText string) (string, error) {
 	return next, nil
 }
 
-// BackupStanding copies PERSONA.md and MEMORY.md into their daily backup
+// BackupStanding copies PERSONA.md, MEMORY.md, and each private MEMORY.md into their daily backup
 // directories if today's snapshot does not exist yet.
 func (f *FS) BackupStanding(now time.Time) (personaWrote, memoryWrote bool, err error) {
 	personaWrote, err = BackupFile(f.layout.PersonaMD, f.layout.PersonaBackups, "PERSONA", now, DefaultBackupKeep)
@@ -290,6 +305,15 @@ func (f *FS) BackupStanding(now time.Time) (personaWrote, memoryWrote bool, err 
 	memoryWrote, err = BackupFile(f.layout.MemoryMD, f.layout.MemoryBackups, "MEMORY", now, DefaultBackupKeep)
 	if err != nil {
 		return personaWrote, memoryWrote, fmt.Errorf("back up MEMORY.md: %w", err)
+	}
+
+	// Each private chat's memory is backed up beside the shared one, under its chat ID.
+	private, _ := filepath.Glob(filepath.Join(f.layout.Root, "private", "*", "MEMORY.md"))
+	for _, src := range private {
+		dir := filepath.Join(f.layout.Root, "backups", "private", filepath.Base(filepath.Dir(src)))
+		if _, err := BackupFile(src, dir, "MEMORY", now, DefaultBackupKeep); err != nil {
+			return personaWrote, memoryWrote, fmt.Errorf("back up private MEMORY.md: %w", err)
+		}
 	}
 	return personaWrote, memoryWrote, nil
 }

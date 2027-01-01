@@ -84,15 +84,25 @@ func (f *FS) Load(rel string) string {
 	return loadMarkdown(filepath.Join(f.layout.Root, filepath.FromSlash(rel)), rel)
 }
 
-// Notes returns sorted relative paths (e.g. "notes/groceries.md") under notes/.
-func (f *FS) Notes() []string {
+// Notes returns sorted relative paths (e.g. "notes/groceries.md") of the shared
+// notes plus, for a private chat, that chat's own notes.
+func (f *FS) Notes(chatID int64) []string {
 	if f == nil || f.layout.Root == "" {
 		return nil
 	}
+
+	dirs := []string{"notes"}
+	if dir := PrivateDir(chatID); dir != "" {
+		dirs = append(dirs, dir+"/notes")
+	}
+
 	var out []string
-	f.walkSub("notes", func(rel string, _ fs.DirEntry) {
-		out = append(out, rel)
-	})
+	for _, dir := range dirs {
+		f.walkSub(dir, func(rel string, _ fs.DirEntry) {
+			out = append(out, rel)
+		})
+	}
+
 	slices.Sort(out)
 	return out
 }
@@ -108,6 +118,11 @@ func (f *FS) List(dir string) (string, error) {
 	f.appendTopLevel(&entries, cleanDir)
 	f.appendSubdir(&entries, "notes", cleanDir)
 	f.appendSubdir(&entries, "inbox", cleanDir)
+
+	// Private folders are listed only when asked for by name, never by default.
+	if strings.HasPrefix(cleanDir, "private/") {
+		f.appendSubdir(&entries, cleanDir, cleanDir)
+	}
 
 	slices.Sort(entries)
 	if len(entries) == 0 {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Preetam/chandra/internal/workspace"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,7 +65,7 @@ func TestMarkdownListWriteEditAndProtectedPaths(t *testing.T) {
 
 	_, err = fs.Write("notes/groceries.md", "# Groceries\n- milk\n")
 	require.NoError(t, err)
-	require.Equal(t, []string{"notes/groceries.md"}, fs.Notes())
+	require.Equal(t, []string{"notes/groceries.md"}, fs.Notes(0))
 
 	listing, err := fs.List("")
 	require.NoError(t, err)
@@ -211,7 +212,7 @@ func TestDeleteArchivesNoteAndProtectsStandingFiles(t *testing.T) {
 	msg, err := ws.Delete("notes/trip.md")
 	require.NoError(t, err)
 	require.Equal(t, "Deleted notes/trip.md.", msg)
-	require.Empty(t, ws.Notes())
+	require.Empty(t, ws.Notes(0))
 
 	archived, err := os.ReadDir(layout.DeletedBackups)
 	require.NoError(t, err)
@@ -219,4 +220,56 @@ func TestDeleteArchivesNoteAndProtectsStandingFiles(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(layout.DeletedBackups, archived[0].Name()))
 	require.NoError(t, err)
 	require.Equal(t, "flight info", string(b))
+}
+
+func TestPrivateFiles(t *testing.T) {
+	t.Run("only the owning chat may name a private path", func(t *testing.T) {
+		assert.True(t, workspace.Visible("private/7/notes/gift.md", 7))
+		assert.True(t, workspace.Visible("notes/groceries.md", 7))
+		assert.True(t, workspace.Visible("notes/groceries.md", -100))
+
+		for _, rel := range []string{"private/7/notes/gift.md", "private", "notes/../private/7/MEMORY.md"} {
+			assert.False(t, workspace.Visible(rel, 8), rel)
+			assert.False(t, workspace.Visible(rel, -100), rel)
+			assert.False(t, workspace.Visible(rel, 0), rel)
+		}
+	})
+
+	t.Run("no chat may open saved histories or backups", func(t *testing.T) {
+		for _, rel := range []string{"state.json", "./state.json", "backups", "backups/memory/MEMORY-2026-10-15.md"} {
+			assert.False(t, workspace.Visible(rel, 7), rel)
+		}
+	})
+
+	t.Run("a private folder holds its own memory and notes", func(t *testing.T) {
+		fs, _ := newTestFS(t)
+
+		_, err := fs.Write("notes/groceries.md", "- milk\n")
+		require.NoError(t, err)
+		_, err = fs.Write("private/7/MEMORY.md", "- surprise dinner\n")
+		require.NoError(t, err)
+		_, err = fs.Write("private/7/notes/gift.md", "- lamp\n")
+		require.NoError(t, err)
+
+		assert.Equal(t, "- surprise dinner\n", fs.Load("private/7/MEMORY.md"))
+		assert.Equal(t, []string{"notes/groceries.md", "private/7/notes/gift.md"}, fs.Notes(7))
+		assert.Equal(t, []string{"notes/groceries.md"}, fs.Notes(8))
+		assert.Equal(t, []string{"notes/groceries.md"}, fs.Notes(-100))
+
+		all, err := fs.List("")
+		require.NoError(t, err)
+		assert.NotContains(t, all, "private")
+
+		own, err := fs.List("private/7")
+		require.NoError(t, err)
+		assert.Contains(t, own, "private/7/MEMORY.md")
+		assert.Contains(t, own, "private/7/notes/gift.md")
+
+		_, err = fs.Write("private/7/state.json", "nope")
+		assert.Error(t, err)
+
+		_, err = fs.Delete("private/7/notes/gift.md")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"notes/groceries.md"}, fs.Notes(7))
+	})
 }

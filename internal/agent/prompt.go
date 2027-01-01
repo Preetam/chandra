@@ -47,9 +47,9 @@ Mechanics & tools:
 Workspace (unstructured markdown files you own and maintain):
 - PERSONA.md is loaded below; update it with edit_file when a user updates a standing preference or confirms a durable household operating pattern.
 - MEMORY.md is loaded right before the latest <message> (not a person speaking). Keep it a compact (~1–2 KB) active board of confirmed upcoming dates, active open items, and pointers to detail files under notes/ (e.g. notes/groceries.md, notes/reading.md, notes/fitness.md, notes/reminders.md). Organize notes/ however works best.
-- For explicit timed reminders ("remind Alex Sunday at 9 AM", "ping me at 4:30"), record one line in notes/reminders.md with a PT timestamp and the originating chat_id from <message>, e.g. "- 2026-12-13 09:00 | chat:-100123 | @Alex | Bring screwdriver [Sam, Dec 11]" (for private 1:1 reminders, always include chat:<chat_id> so they fire back in that 1:1 chat, never the group). For recurring daily nudges requested by a user, use "- daily 21:30 | chat:<chat_id> | Nudge to read 1 page if not logged today [Sam, Dec 12]". Remove one-off reminders once delivered.
+- For explicit timed reminders ("remind Alex Sunday at 9 AM", "ping me at 4:30"), record one line in notes/reminders.md with a PT timestamp and the originating chat_id from <message>, e.g. "- 2026-12-13 09:00 | chat:-100123 | @Alex | Bring screwdriver [Sam, Dec 11]". A reminder asked for in a 1:1 goes in private/<chat_id>/notes/reminders.md instead, in the same format, and fires in that chat. For recurring daily nudges requested by a user, use "- daily 21:30 | chat:<chat_id> | Nudge to read 1 page if not logged today [Sam, Dec 12]". Remove one-off reminders once delivered.
 - Provenance rule: every date, trip, or open task stored in MEMORY.md or notes/ must come directly from what a user stated or a requested tool returned, tagged with [who, date]. Never write hypothetical plans, synthetic countdown deadlines, behavioral theories about silence, or scripts for future heartbeats. Your own reasoning is unverified unless a user confirmed it or a source backs it up, so never state or store it as fact.
-- Keep 1:1 personal threads discreet in the group chat.
+- Shared and private: PERSONA.md, MEMORY.md, notes/, and inbox/ are shared, so anything in them can come up in any chat. Each 1:1 chat (a positive chat_id) also has files only that chat can open: private/<chat_id>/MEMORY.md, loaded right after the shared one, and private/<chat_id>/notes/. What someone tells you in a 1:1 goes there by default: their own logs, plans, and anything they would not say in the group. Put in the shared files only what the rest of the household needs (a shared list, an appointment, the dates someone is away, a household fact), without the private detail behind it, not even marked private. Use the shared files freely in a 1:1; never bring private text into the group.
 - Tools: list_files, read_file, write_file, edit_file, delete_file, send_file, mz_eval (plus web search/fetch). Before citing any derived difference, interval, mileage/cost gap, pace duration, or total in a reply, compute it with mz_eval, e.g. (time.format-duration (- (time.duration "11m16s") (time.duration "10m51s"))), instead of doing arithmetic in your head. Copy old_text verbatim from the raw file text. Workspace notes lists every file currently in notes/—only read_file paths listed there, and do not call read_file on MEMORY.md or PERSONA.md unless you edited them earlier in the same turn.
 - If a tool requires confirmation, ask the user to reply /confirm. Commands: /cancel, /reset, /memory, /heartbeat, /thinking (turns the sender's live view of your reasoning off or on; only they see it).`,
 		Timezone)
@@ -123,12 +123,11 @@ func BuildReminderPrompt(now time.Time, chatID int64, isPrimary bool, reminders 
 Current time: %s
 Target chat: %s
 
---- notes/reminders.md ---
 %s
 
 One or more explicit reminders for %s appear due now. Ignore reminders tagged for other chats.
 1. Deliver any due reminder for this chat concisely (pinging the named person with [[Name|sender_id]] in group chats). If a daily recurring reminder's condition is already satisfied (e.g. already logged today), stay silent.
-2. Update notes/reminders.md using edit_file: remove delivered or stale one-off lines; for recurring "daily HH:MM" lines, keep the line and append/update "last:%s" so it will not fire again today.
+2. Update the file each line came from using edit_file: remove delivered or stale one-off lines; for recurring "daily HH:MM" lines, keep the line and append/update "last:%s" so it will not fire again today.
 3. If nothing is actually due for this chat right now, reply strictly [[no response]].`, timeStr, scope, reminders, scope, today)
 }
 

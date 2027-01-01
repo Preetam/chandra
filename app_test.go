@@ -525,3 +525,60 @@ func TestPrivateDailyReminderRoutesTo1on1AndFiresOncePerDay(t *testing.T) {
 	a.wg.Wait()
 	require.Equal(t, 1, llm.calls())
 }
+
+func TestPrivateChatsStayPrivate(t *testing.T) {
+	loc := agent.LoadTimezone()
+
+	t.Run("a private reminder fires only in its own chat", func(t *testing.T) {
+		llm := newMockLLM(t)
+		llm.On("ChatCompletion", mock.Anything, reqContaining("Pick up the necklace")).Return(textResp("Necklace today."), nil).Once()
+
+		a, bot, layout := testApp(t, llm, -100)
+		_, err := a.workspace.Write("private/7/notes/reminders.md", "- 2026-12-13 09:00 | Pick up the necklace\n")
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(layout.RemindersMD, []byte("# Reminders\n"), 0o600))
+		bot.On("SendMessage", int64(7), "Necklace today.").Return(nil).Once()
+
+		a.checkScheduleAt(time.Date(2026, time.December, 13, 9, 0, 0, 0, loc))
+		a.wg.Wait()
+
+		require.Equal(t, 1, llm.calls())
+	})
+
+	t.Run("a memory pass reads the group and its own chat only", func(t *testing.T) {
+		threads := map[string]agent.Thread{"-100": {}, "7": {}, "8": {}}
+
+		group := visibleThreads(threads, -100)
+		require.Len(t, group, 1)
+		require.Contains(t, group, "-100")
+
+		own := visibleThreads(threads, 7)
+		require.Len(t, own, 2)
+		require.Contains(t, own, "7")
+		require.NotContains(t, own, "8")
+	})
+
+	t.Run("a file sent in a private chat is saved where the group cannot open it", func(t *testing.T) {
+		llm := newMockLLM(t)
+		llm.On("ChatCompletion", mock.Anything, reqContaining(`path="private/7/inbox/1-plan.txt"`)).Return(textResp("Got it."), nil).Once()
+
+		a, bot, layout := testApp(t, llm, -100)
+		bot.On("SendChatAction", int64(7), "typing").Return(nil).Maybe()
+		bot.On("DownloadFile", mock.Anything, "f1", filepath.Join(layout.Root, "private", "7", "inbox", "1-plan.txt"), mock.Anything).
+			Run(func(args mock.Arguments) {
+				require.NoError(t, os.WriteFile(args.String(2), []byte("plan"), 0o600))
+			}).Return(nil).Once()
+		bot.On("SendReply", int64(7), "Got it.", 1).Return(nil).Once()
+
+		a.acceptUpdate(telegram.Update{UpdateID: 1, Message: &telegram.Message{
+			MessageID: 1,
+			Date:      time.Date(2026, time.December, 13, 9, 0, 0, 0, loc).Unix(),
+			Chat:      telegram.Chat{ID: 7, Type: "private"},
+			From:      &telegram.User{ID: 7, Username: "sam"},
+			Document:  &telegram.Document{FileID: "f1", FileName: "plan.txt", FileSize: 4},
+		}})
+		a.wg.Wait()
+
+		require.False(t, workspace.Visible("private/7/inbox/1-plan.txt", -100))
+	})
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -117,7 +118,7 @@ func (a *app) saveInboundFile(ctx context.Context, msg *telegram.Message, att te
 	if err != nil {
 		return savedFile{}, mapDownloadSizeErr(att, err)
 	}
-	return a.buildSavedFile(dest, att), nil
+	return buildSavedFile(dest, inboxDir(msg.Chat.ID), att), nil
 }
 
 func validateInboundSize(att telegram.InboundAttachment, limit int64) error {
@@ -147,10 +148,15 @@ func mapDownloadSizeErr(att telegram.InboundAttachment, err error) error {
 	}
 }
 
-// downloadToInbox saves an attachment to the shared inbox/, or to the sender's
-// private inbox when it arrives in a 1:1 chat, so the group cannot open it.
+// inboxDir is where a chat's attachments are saved, relative to the data
+// directory: the shared inbox/ for a group, and the sender's private inbox for
+// a 1:1 chat, so the group cannot open what was sent privately.
+func inboxDir(chatID int64) string {
+	return path.Join(workspace.PrivateDir(chatID), "inbox")
+}
+
 func (a *app) downloadToInbox(ctx context.Context, msg *telegram.Message, att telegram.InboundAttachment, limit int64) (string, error) {
-	dir := filepath.Join(a.layout.Root, filepath.FromSlash(workspace.PrivateDir(msg.Chat.ID)), "inbox")
+	dir := filepath.Join(a.layout.Root, filepath.FromSlash(inboxDir(msg.Chat.ID)))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -162,13 +168,9 @@ func (a *app) downloadToInbox(ctx context.Context, msg *telegram.Message, att te
 	return dest, nil
 }
 
-func (a *app) buildSavedFile(dest string, att telegram.InboundAttachment) savedFile {
+func buildSavedFile(dest, dir string, att telegram.InboundAttachment) savedFile {
 	name := filepath.Base(dest)
-	saved := savedFile{Rel: "inbox/" + name, Name: name}
-	if rel, err := filepath.Rel(a.layout.Root, dest); err == nil {
-		saved.Rel = filepath.ToSlash(rel)
-	}
-
+	saved := savedFile{Rel: path.Join(dir, name), Name: name}
 	if fi, err := os.Stat(dest); err == nil {
 		saved.Size = fi.Size()
 	}

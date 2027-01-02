@@ -19,20 +19,35 @@ var ToolExecTimeout = 20 * time.Second
 // ToolHandler executes one tool call and returns its structured ToolResult.
 type ToolHandler func(ctx context.Context, args map[string]any) (ToolResult, error)
 
-var errNotVisible = errors.New("this chat cannot open that path")
+var (
+	errNotVisible     = errors.New("this chat cannot open that path")
+	errSharedReadOnly = errors.New("a 1:1 chat cannot change shared files; write under its private folder instead")
+)
 
-type chatIDKey struct{}
+type accessKey struct{}
 
-// WithChat records which chat a turn runs in, which decides the private files
-// its file tools may open.
-func WithChat(ctx context.Context, chatID int64) context.Context {
-	return context.WithValue(ctx, chatIDKey{}, chatID)
+// WithAccess records what the turn's file tools may open and change.
+func WithAccess(ctx context.Context, access workspace.Access) context.Context {
+	return context.WithValue(ctx, accessKey{}, access)
 }
 
-func visiblePath(ctx context.Context, rel string) (string, error) {
-	chatID, _ := ctx.Value(chatIDKey{}).(int64)
-	if !workspace.Visible(rel, chatID) {
+func readablePath(ctx context.Context, rel string) (string, error) {
+	access, _ := ctx.Value(accessKey{}).(workspace.Access)
+	if !access.CanRead(rel) {
 		return "", errNotVisible
+	}
+
+	return rel, nil
+}
+
+func writablePath(ctx context.Context, rel string) (string, error) {
+	access, _ := ctx.Value(accessKey{}).(workspace.Access)
+	if !access.CanRead(rel) {
+		return "", errNotVisible
+	}
+
+	if !access.CanWrite(rel) {
+		return "", errSharedReadOnly
 	}
 
 	return rel, nil
@@ -129,31 +144,19 @@ func RegisterBuiltinTools(r *Registry, ws workspace.Store) error {
 func listFilesTool(ws workspace.Store) Tool {
 	return Tool{
 		Name:        ToolListFiles,
-		Description: "List files in the workspace (PERSONA.md, MEMORY.md, notes/*, inbox/*). Pass an optional dir such as \"notes\" or \"inbox\".",
+		Description: "List files in the workspace (PERSONA.md, MEMORY.md, notes/*, inbox/*). Pass an optional dir such as \"notes\", \"inbox\", or a 1:1 chat's own \"private/<chat_id>\".",
 		Parameters:  OptionalProps(Prop("dir", "string", "Optional subdirectory relative to the data directory")),
 		Handler: func(ctx context.Context, args map[string]any) (ToolResult, error) {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			dir, err := visiblePath(ctx, StringArg(args, "dir"))
+			dir, err := readablePath(ctx, StringArg(args, "dir"))
 			if err != nil {
 				return ToolResult{}, err
 			}
 
 			out, err := ws.List(dir)
-			if err != nil || dir != "" {
-				return ToolResult{Text: out}, err
-			}
-
-			// A full listing in a private chat also shows that chat's own files.
-			chatID, _ := ctx.Value(chatIDKey{}).(int64)
-			if own := workspace.PrivateDir(chatID); own != "" {
-				if more, err := ws.List(own); err == nil && more != "(empty)" {
-					out = strings.TrimPrefix(out+"\n", "(empty)\n") + more
-				}
-			}
-
-			return ToolResult{Text: out}, nil
+			return ToolResult{Text: out}, err
 		},
 	}
 }
@@ -167,7 +170,7 @@ func readFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			rel, err := readablePath(ctx, StringArg(args, "path"))
 			if err != nil {
 				return ToolResult{}, err
 			}
@@ -194,7 +197,7 @@ func writeFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			rel, err := writablePath(ctx, StringArg(args, "path"))
 			if err != nil {
 				return ToolResult{}, err
 			}
@@ -219,7 +222,7 @@ func editFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			rel, err := writablePath(ctx, StringArg(args, "path"))
 			if err != nil {
 				return ToolResult{}, err
 			}
@@ -239,7 +242,7 @@ func deleteFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			rel, err := writablePath(ctx, StringArg(args, "path"))
 			if err != nil {
 				return ToolResult{}, err
 			}
@@ -266,7 +269,7 @@ func sendFileTool(ws workspace.Store) Tool {
 			if err := ctx.Err(); err != nil {
 				return ToolResult{}, err
 			}
-			rel, err := visiblePath(ctx, StringArg(args, "path"))
+			rel, err := readablePath(ctx, StringArg(args, "path"))
 			if err != nil {
 				return ToolResult{}, err
 			}

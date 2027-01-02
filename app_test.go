@@ -579,6 +579,6 @@ func TestPrivateChatsStayPrivate(t *testing.T) {
 		}})
 		a.wg.Wait()
 
-		require.False(t, workspace.Visible("private/7/inbox/1-plan.txt", -100))
+		require.False(t, workspace.Access{ChatID: -100}.CanRead("private/7/inbox/1-plan.txt"))
 	})
 }

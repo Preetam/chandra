@@ -588,3 +588,43 @@ func TestPrivateChatFiles(t *testing.T) {
 		assert.NotContains(t, toolResult, "lamp")
 	})
 }
+
+func TestSharedFilesAreReadOnlyFromAPrivateChat(t *testing.T) {
+	// edit runs one turn in chat 7 where the model appends to path, and returns
+	// the workspace afterwards.
+	edit := func(t *testing.T, hasGroup bool, path string) *workspace.FS {
+		t.Helper()
+
+		layout := workspace.NewLayout(t.TempDir())
+		require.NoError(t, layout.EnsureDirs())
+		ws := workspace.New(layout)
+		reg := &agent.Registry{}
+		require.NoError(t, agent.RegisterBuiltinTools(reg, ws))
+
+		llm := newMockCompleter(t)
+		llm.On("ChatCompletion", mock.Anything, requestWithToolRole()).Return(textResp("Done."), nil).Once()
+		llm.On("ChatCompletion", mock.Anything, mock.Anything).
+			Return(toolResp("c1", "edit_file", `{"path":"`+path+`","old_text":"","new_text":"added"}`), nil).Once()
+
+		engine := &agent.Engine{Client: llm, Model: "m", Registry: reg, Workspace: ws, HasGroup: hasGroup}
+		_, err := engine.RunTurn(t.Context(), agent.Thread{Msgs: []agent.Message{{Role: "user", Content: "note this"}}},
+			agent.InboundEnvelope{ChatID: 7}, "", "")
+		require.NoError(t, err)
+
+		return ws
+	}
+
+	t.Run("shared memory and notes cannot be changed", func(t *testing.T) {
+		assert.Empty(t, edit(t, true, "MEMORY.md").LoadMemory())
+		assert.Empty(t, edit(t, true, "notes/groceries.md").Load("notes/groceries.md"))
+	})
+
+	t.Run("its own private files and the persona can", func(t *testing.T) {
+		assert.Equal(t, "added", edit(t, true, "private/7/MEMORY.md").Load("private/7/MEMORY.md"))
+		assert.Equal(t, "added", edit(t, true, "PERSONA.md").LoadPersona())
+	})
+
+	t.Run("with no group chat the one chat owns the shared files", func(t *testing.T) {
+		assert.Equal(t, "added", edit(t, false, "MEMORY.md").LoadMemory())
+	})
+}

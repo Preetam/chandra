@@ -33,7 +33,7 @@ The model manages its own markdown files inside `CHANDRA_DATA_DIR`:
 - `MEMORY.md` — short (~1–2 KB) active board of confirmed dates, open tasks, and pointers to topic files.
 - `notes/*.md` — detail files created by the model (`notes/groceries.md`, `notes/reminders.md`, etc.).
 
-Those files are shared: every chat can read them. Each private chat also has a folder no other chat can open, `private/<chat_id>/`, with its own `MEMORY.md` (loaded right after the shared one), `notes/`, reminders, and `inbox/`. What someone tells Chandra in a 1:1 and would not say in the group is kept there. Group turns, check-ins, and the 2:30 AM pass run without access to any private folder, and the 2:30 AM pass reads only group messages, so nothing private can be carried into a shared file or a group reply.
+Those files are shared: every chat can read them. Each private chat also has a folder no other chat can open, `private/<chat_id>/`, with its own `MEMORY.md` (loaded right after the shared one), `notes/`, reminders, and `inbox/`. When a group chat is configured, a 1:1 can read the shared files but write only to its own folder and `PERSONA.md`, so what someone tells Chandra privately stays there. Group turns, check-ins, and the 2:30 AM pass run without access to any private folder, and the 2:30 AM pass reads only group messages, so nothing private can be carried into a shared file or a group reply.
 
 Every date, plan, or task written to memory carries a source tag (`[Alex, Dec 11]`) so scheduled passes do not mix guesses with confirmed facts.
 

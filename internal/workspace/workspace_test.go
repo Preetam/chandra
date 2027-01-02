@@ -224,21 +224,37 @@ func TestDeleteArchivesNoteAndProtectsStandingFiles(t *testing.T) {
 
 func TestPrivateFiles(t *testing.T) {
 	t.Run("only the owning chat may name a private path", func(t *testing.T) {
-		assert.True(t, workspace.Visible("private/7/notes/gift.md", 7))
-		assert.True(t, workspace.Visible("notes/groceries.md", 7))
-		assert.True(t, workspace.Visible("notes/groceries.md", -100))
+		assert.True(t, workspace.Access{ChatID: 7}.CanRead("private/7/notes/gift.md"))
+		assert.True(t, workspace.Access{ChatID: 7}.CanRead("notes/groceries.md"))
+		assert.True(t, workspace.Access{ChatID: -100}.CanRead("notes/groceries.md"))
 
 		for _, rel := range []string{"private/7/notes/gift.md", "private", "notes/../private/7/MEMORY.md"} {
-			assert.False(t, workspace.Visible(rel, 8), rel)
-			assert.False(t, workspace.Visible(rel, -100), rel)
-			assert.False(t, workspace.Visible(rel, 0), rel)
+			assert.False(t, workspace.Access{ChatID: 8}.CanRead(rel), rel)
+			assert.False(t, workspace.Access{ChatID: -100}.CanRead(rel), rel)
+			assert.False(t, workspace.Access{ChatID: 0}.CanRead(rel), rel)
 		}
 	})
 
 	t.Run("no chat may open saved histories or backups", func(t *testing.T) {
 		for _, rel := range []string{"state.json", "./state.json", "backups", "backups/memory/MEMORY-2026-10-15.md"} {
-			assert.False(t, workspace.Visible(rel, 7), rel)
+			assert.False(t, workspace.Access{ChatID: 7}.CanRead(rel), rel)
 		}
+	})
+
+	t.Run("with a group chat, a private chat changes only its own files and the persona", func(t *testing.T) {
+		private := workspace.Access{ChatID: 7, SharedReadOnly: true}
+		assert.True(t, private.CanWrite("private/7/notes/gift.md"))
+		assert.True(t, private.CanWrite("PERSONA.md"))
+		assert.True(t, private.CanRead("MEMORY.md"))
+		assert.False(t, private.CanWrite("MEMORY.md"))
+		assert.False(t, private.CanWrite("notes/groceries.md"))
+		assert.False(t, private.CanWrite("private/8/notes/gift.md"))
+
+		group := workspace.Access{ChatID: -100, SharedReadOnly: true}
+		assert.True(t, group.CanWrite("MEMORY.md"))
+		assert.False(t, group.CanWrite("private/7/MEMORY.md"))
+
+		assert.True(t, workspace.Access{ChatID: 7}.CanWrite("MEMORY.md"))
 	})
 
 	t.Run("a private folder holds its own memory and notes", func(t *testing.T) {

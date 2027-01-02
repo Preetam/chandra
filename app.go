@@ -183,6 +183,7 @@ func newApp(cfg appConfig) *app {
 			Registry:  cfg.Registry,
 			Workspace: ws,
 			Provider:  cfg.Provider,
+			HasGroup:  cfg.GroupID != 0,
 		},
 	}
 	if t, ok := cfg.LLM.(transcriber); ok {

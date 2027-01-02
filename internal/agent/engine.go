@@ -33,6 +33,9 @@ type Engine struct {
 	// ReadOnlyTools rejects write_file and edit_file at execution time while
 	// keeping the request's tool definitions identical for prefix caching.
 	ReadOnlyTools bool
+	// HasGroup says a shared group chat is configured. Then a 1:1 chat can read
+	// the shared files but change only its own private ones and PERSONA.md.
+	HasGroup bool
 	// Progress, when set, receives the model's reasoning and sources as they
 	// are generated. It only observes: the turn's result is the same without it.
 	Progress func(openrouter.StreamEvent)
@@ -45,7 +48,7 @@ func (e *Engine) RunTurn(ctx context.Context, thread Thread, env InboundEnvelope
 	sysPrompt := BuildSystemPrompt(thread, persona)
 	notes := e.workspaceNotes(env.ChatID)
 	memory += e.privateMemory(env.ChatID)
-	ctx = WithChat(ctx, env.ChatID)
+	ctx = WithAccess(ctx, workspace.Access{ChatID: env.ChatID, SharedReadOnly: e.HasGroup})
 	logInboundUser(thread.Msgs, env)
 
 	var outcome TurnOutcome

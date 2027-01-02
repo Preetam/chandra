@@ -240,11 +240,20 @@ func PrivateDir(chatID int64) string {
 	return "private/" + strconv.FormatInt(chatID, 10)
 }
 
-// Visible reports whether a turn running in chatID may name rel. Shared files
-// are visible everywhere; private/<id>/ only to chat <id>. state.json holds
-// every chat's history and backups/ holds old copies of every file, so the
-// model can open neither.
-func Visible(rel string, chatID int64) bool {
+// Access is what one turn may do with the workspace, decided by the chat it
+// runs in. Every chat reads the shared files. A private chat also owns
+// private/<its id>/, which no other chat can open.
+type Access struct {
+	ChatID int64
+	// SharedReadOnly stops a private chat from changing shared files, so nothing
+	// said privately can be written where the group reads it. It is set when a
+	// group chat exists; a lone private chat owns the shared files too.
+	SharedReadOnly bool
+}
+
+// CanRead reports whether the turn may open rel. state.json holds every chat's
+// history and backups/ holds old copies of every file, so no turn can open them.
+func (a Access) CanRead(rel string) bool {
 	clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
 	if clean == "state.json" || clean == "backups" || strings.HasPrefix(clean, "backups/") {
 		return false
@@ -254,9 +263,27 @@ func Visible(rel string, chatID int64) bool {
 		return true
 	}
 
-	dir := PrivateDir(chatID)
+	own := PrivateDir(a.ChatID)
 
-	return dir != "" && (clean == dir || strings.HasPrefix(clean, dir+"/"))
+	return own != "" && (clean == own || strings.HasPrefix(clean, own+"/"))
+}
+
+// CanWrite reports whether the turn may change rel. PERSONA.md stays writable
+// from a private chat because a preference about how Chandra works applies
+// everywhere.
+func (a Access) CanWrite(rel string) bool {
+	if !a.CanRead(rel) {
+		return false
+	}
+
+	own := PrivateDir(a.ChatID)
+	if !a.SharedReadOnly || own == "" {
+		return true
+	}
+
+	clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+
+	return clean == "PERSONA.md" || strings.HasPrefix(clean, own+"/")
 }
 
 // A private folder mirrors the shared layout: its own MEMORY.md and notes/.
